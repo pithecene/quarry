@@ -64,6 +64,7 @@ function expectedRemainder(before: string[], keptDay: string): string[] {
       .filter((id) => !kept.has(id))
       .map((id) => `${dataset}expired/${id}`),
     ...before.filter((key) => /^artifacts\/.*\/volumes\/[^/]+\/latest$/.test(key)),
+    ...(before.includes(`${dataset}index-complete.json`) ? [`${dataset}index-complete.json`] : []),
     `${dataset}latest`
   ].sort()
 }
