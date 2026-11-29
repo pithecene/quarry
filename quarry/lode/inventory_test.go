@@ -106,6 +106,7 @@ func inventoryFixture(t *testing.T, store lode.RangeStore, n int) (*lode.Records
 		}
 		return got, err
 	}
+	makeUnmigratedLegacyDataset(ctx, t, store, "quarry")
 	return ds, ids, read
 }
 
@@ -267,8 +268,10 @@ func TestInventory_FindsPartitionOnlyCommits(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				makeUnmigratedLegacyDataset(ctx, t, store, "quarry")
 				if tc.expired {
 					residual(t, store, ds, late.ID)
+					makeUnmigratedLegacyDataset(ctx, t, store, "quarry")
 					continue
 				}
 				if err := store.Delete(ctx, "datasets/quarry/segments/"+string(late.ID)+"/manifest.json"); err != nil {
@@ -377,7 +380,8 @@ func TestInventory_FindsAPartitionOnlyCommitInADatasetNamedSegments(t *testing.T
 }
 
 // openRun1 opens dataset over store and returns it with a write of one record
-// of run r1, which returns the snapshot's ID.
+// of run r1, which converts commits into unmigrated 1.2.0 format so legacy
+// Inventory fallback tests exercise pre-migration datasets.
 func openRun1(t *testing.T, dataset string, store lode.RangeStore) (*lode.Records[lode.D], func(seq int) lode.SnapshotID) {
 	t.Helper()
 	ds, err := qlode.OpenDataset(t.Context(), dataset, store)
@@ -391,7 +395,73 @@ func openRun1(t *testing.T, dataset string, store lode.RangeStore) (*lode.Record
 		if err != nil {
 			t.Fatal(err)
 		}
+		makeUnmigratedLegacyDataset(t.Context(), t, store, dataset)
 		return snap.ID
+	}
+}
+
+func makeUnmigratedLegacyDataset(ctx context.Context, t *testing.T, store lode.RangeStore, dataset string) {
+	t.Helper()
+	if err := store.Delete(ctx, "datasets/"+dataset+"/index-complete.json"); err != nil && !errors.Is(err, lode.ErrNotFound) {
+		t.Fatal(err)
+	}
+	keys, err := store.List(ctx, "datasets/"+dataset+"/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	downgrade := strings.NewReplacer(
+		`"format_version":"1.3.0"`, `"format_version":"1.2.0"`,
+		`"format_version": "1.3.0"`, `"format_version": "1.2.0"`,
+		`"publication_protocol":"index-first-v1",`, ``,
+		`"publication_protocol": "index-first-v1",`, ``,
+		`"partition_index":"complete",`, ``,
+		`"partition_index": "complete",`, ``,
+	)
+	for _, k := range keys {
+		if !strings.HasPrefix(k, "datasets/"+dataset+"/segments/") || !strings.HasSuffix(k, "/manifest.json") {
+			continue
+		}
+		raw, rErr := readAll(ctx, store, k)
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		v12 := downgrade.Replace(string(raw))
+		if v12 != string(raw) {
+			if err := store.Delete(ctx, k); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.Put(ctx, k, strings.NewReader(v12)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for _, k := range keys {
+		rest, ok := strings.CutSuffix(k, "/reference")
+		if !ok || !strings.HasPrefix(k, "datasets/"+dataset+"/partitions/") {
+			continue
+		}
+		idx := strings.LastIndex(rest, "/segments/")
+		if idx < 0 {
+			continue
+		}
+		id := rest[idx+len("/segments/"):]
+		canonKey := "datasets/" + dataset + "/segments/" + id + "/manifest.json"
+		raw, rErr := readAll(ctx, store, canonKey)
+		if rErr != nil {
+			if errors.Is(rErr, lode.ErrNotFound) {
+				continue
+			}
+			t.Fatal(rErr)
+		}
+		copyKey := rest + "/manifest.json"
+		if exists, _ := store.Exists(ctx, copyKey); !exists {
+			if err := store.Put(ctx, copyKey, bytes.NewReader(raw)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := store.Delete(ctx, k); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -503,6 +573,7 @@ func TestInventory_ReadsAPartitionOnlySnapshotFromOneCopy(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				makeUnmigratedLegacyDataset(ctx, t, mem, "quarry")
 				if err := mem.Delete(ctx, "datasets/quarry/segments/"+string(snap.ID)+"/manifest.json"); err != nil {
 					t.Fatal(err)
 				}
@@ -547,5 +618,55 @@ func TestInventory_ReadsAPartitionOnlySnapshotFromOneCopy(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestInventory_IndexCompleteReadsOnlyRunPartition(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	gets := &getCountingStore{RangeStore: lode.NewMemory(), gets: map[string]int{}}
+	store := &listCountingStore{RangeStore: gets}
+	ds, err := qlode.OpenDataset(ctx, "quarry", store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var bgIDs []lode.SnapshotID
+	for i := range 15 {
+		rec := lode.D{"source": "src", "category": "cat", "day": artifactTestDay, "run_id": "r-bg", "event_type": "item", "seq": i}
+		snap, wErr := ds.Write(ctx, []lode.D{rec}, nil)
+		if wErr != nil {
+			t.Fatal(wErr)
+		}
+		bgIDs = append(bgIDs, snap.ID)
+	}
+	targetSnap, err := ds.Write(ctx, []lode.D{
+		{"source": "src", "category": "cat", "day": artifactTestDay, "run_id": "r1", "event_type": "item", "seq": 1},
+		{"source": "src", "category": "cat", "day": artifactTestDay, "run_id": "r1", "event_type": "run_complete", "seq": 2},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	store.reset()
+	gets.mu.Lock()
+	clear(gets.gets)
+	gets.mu.Unlock()
+
+	inv := qlode.NewInventory("quarry", store, ds)
+	const prefix = "source=src/category=cat/day=" + artifactTestDay + "/run_id=r1/"
+	snaps, err := inv.RunSnapshots(ctx, prefix)
+	if err != nil || len(snaps) != 1 || snaps[0].ID != targetSnap.ID {
+		t.Fatalf("RunSnapshots(index-complete) = %v, %v; want [%s]", snaps, err, targetSnap.ID)
+	}
+	store.mu.Lock()
+	lists := slices.Clone(store.lists)
+	store.mu.Unlock()
+	if slices.Contains(lists, "datasets/quarry/segments/") {
+		t.Fatalf("index-complete Inventory listed canonical segments/: %v", lists)
+	}
+	for _, bgID := range bgIDs {
+		if gets.gets["datasets/quarry/segments/"+string(bgID)+"/manifest.json"] > 0 {
+			t.Fatalf("index-complete Inventory loaded background manifest %s", bgID)
+		}
 	}
 }

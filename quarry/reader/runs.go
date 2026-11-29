@@ -10,9 +10,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"net/url"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pithecene/lode/lode"
@@ -175,46 +177,100 @@ func (r *Reader) ListRuns(ctx context.Context, sel Selector, opts ListOptions) (
 	sort.Strings(starts)
 
 	page := Page{Runs: []Run{}}
-	for i, key := range starts {
-		run, err := r.readRun(ctx, key)
-		if err != nil {
-			return Page{}, err
-		}
-		if opts.State != "" && run.State != opts.State {
-			continue
-		}
-		page.Runs = append(page.Runs, run)
-		if opts.Limit > 0 && len(page.Runs) == opts.Limit {
-			more, err := r.anyMatch(ctx, starts[i+1:], opts.State)
+	if opts.State == "" && opts.Limit > 0 && len(starts) > opts.Limit {
+		next := starts[opts.Limit-1]
+		for item, err := range r.streamRuns(ctx, starts[:opts.Limit]) {
 			if err != nil {
 				return Page{}, err
 			}
-			if more {
-				page.Next = key
-			}
+			page.Runs = append(page.Runs, item.run)
+		}
+		page.Next = next
+		return page, nil
+	}
+
+	var lastKey string
+	for item, err := range r.streamRuns(ctx, starts) {
+		if err != nil {
+			return Page{}, err
+		}
+		if opts.State != "" && item.run.State != opts.State {
+			continue
+		}
+		if opts.Limit > 0 && len(page.Runs) == opts.Limit {
+			page.Next = lastKey
 			break
 		}
+		page.Runs = append(page.Runs, item.run)
+		lastKey = item.key
 	}
 	return page, nil
 }
 
-// anyMatch reports whether any of the remaining start keys is a run in the
-// wanted state, so a page carries a cursor only when another match exists.
-// Without a state filter every remaining key matches, and nothing is read.
-func (r *Reader) anyMatch(ctx context.Context, rest []string, state State) (bool, error) {
-	if state == "" {
-		return len(rest) > 0, nil
-	}
-	for _, key := range rest {
-		run, err := r.readRun(ctx, key)
-		if err != nil {
-			return false, err
+// runReadConcurrency bounds concurrent run-record reads during ListRuns so
+// state-filtered listings overlap network RTTs without provoking throttling.
+const runReadConcurrency = 16
+
+type runItem struct {
+	key string
+	run Run
+}
+
+type runOutcome struct {
+	run Run
+	err error
+}
+
+type runFuture struct {
+	key string
+	ch  chan runOutcome
+}
+
+func (r *Reader) streamRuns(ctx context.Context, starts []string) iter.Seq2[runItem, error] {
+	return func(yield func(runItem, error) bool) {
+		if len(starts) == 0 {
+			return
 		}
-		if run.State == state {
-			return true, nil
+		runCtx, cancel := context.WithCancel(ctx)
+		sem := make(chan struct{}, runReadConcurrency)
+		queue := make(chan runFuture, runReadConcurrency)
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer close(queue)
+			var workers sync.WaitGroup
+			defer workers.Wait()
+			for _, key := range starts {
+				select {
+				case sem <- struct{}{}:
+				case <-runCtx.Done():
+					return
+				}
+				ch := make(chan runOutcome, 1)
+				queue <- runFuture{key: key, ch: ch}
+				workers.Add(1)
+				go func(k string, out chan<- runOutcome) {
+					defer workers.Done()
+					defer func() { <-sem }()
+					run, err := r.readRun(runCtx, k)
+					out <- runOutcome{run: run, err: err}
+				}(key, ch)
+			}
+		}()
+		defer func() {
+			cancel()
+			for range queue {
+			}
+			wg.Wait()
+		}()
+		for fut := range queue {
+			res := <-fut.ch
+			if !yield(runItem{key: fut.key, run: res.run}, res.err) {
+				return
+			}
 		}
 	}
-	return false, nil
 }
 
 // isStartKeyUnder reports whether key has the shape of a start-record key,

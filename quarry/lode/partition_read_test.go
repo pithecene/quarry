@@ -74,3 +74,73 @@ func TestReadPartitionRecords_ReadsEachKeyOnce(t *testing.T) {
 		t.Errorf("read %d manifests, want %d", manifests, batches)
 	}
 }
+
+func TestReadPartitionRecords_SelectiveRetrievalAndEmptyPartition(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store := &getCountingStore{RangeStore: lode.NewMemory(), gets: map[string]int{}}
+	ds, err := qlode.OpenDataset(ctx, "quarry", store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for bg := range 20 {
+		rec := lode.D{"source": "src", "category": "cat", "day": artifactTestDay, "run_id": "r-bg", "event_type": "item", "seq": bg}
+		if _, err := ds.Write(ctx, []lode.D{rec}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for seq := range 2 {
+		rec := lode.D{"source": "src", "category": "cat", "day": artifactTestDay, "run_id": "r-target", "event_type": "item", "seq": seq}
+		if _, err := ds.Write(ctx, []lode.D{rec}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	view, err := qlode.OpenView(ctx, "quarry", store)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("reads only the requested partition manifests", func(t *testing.T) {
+		store.mu.Lock()
+		clear(store.gets)
+		store.mu.Unlock()
+
+		target, err := lode.ParsePartitionPath("source=src/category=cat/day=" + artifactTestDay + "/run_id=r-target/event_type=item")
+		if err != nil {
+			t.Fatal(err)
+		}
+		recs, err := qlode.ReadPartitionRecords(ctx, view, target)
+		if err != nil || len(recs) != 2 {
+			t.Fatalf("ReadPartitionRecords = %d records, %v; want 2", len(recs), err)
+		}
+		manifests := 0
+		for key := range store.gets {
+			if strings.HasSuffix(key, "/manifest.json") {
+				manifests++
+			}
+		}
+		if manifests != 2 {
+			t.Fatalf("loaded %d manifests, want 2 (skipping all 20 background snapshots)", manifests)
+		}
+	})
+
+	t.Run("empty partition returns nil without scanning dataset manifests", func(t *testing.T) {
+		store.mu.Lock()
+		clear(store.gets)
+		store.mu.Unlock()
+
+		empty, err := lode.ParsePartitionPath("source=src/category=cat/day=" + artifactTestDay + "/run_id=r-absent/event_type=item")
+		if err != nil {
+			t.Fatal(err)
+		}
+		recs, err := qlode.ReadPartitionRecords(ctx, view, empty)
+		if err != nil || len(recs) != 0 {
+			t.Fatalf("ReadPartitionRecords(empty) = %v, %v; want empty, nil", recs, err)
+		}
+		for key := range store.gets {
+			if strings.HasSuffix(key, "/manifest.json") {
+				t.Fatalf("empty partition read loaded manifest %s", key)
+			}
+		}
+	})
+}

@@ -248,9 +248,8 @@ func seedHead(t *testing.T, store lode.Store, pending bool, opts []lode.DatasetO
 
 // A dataset whose head records bundled components keeps them, whether an
 // earlier release published that head or an interrupted first commit staged
-// it: Lode reconstructs each component by its recorded name, and Quarry's
-// commit appends to the dataset. A staged head's commit is abandoned, so its
-// record is not in the next snapshot (Lode's CONTRACT_CORE.md, pending commits).
+// it: Lode reconstructs each component by its recorded name, completes a
+// staged head whose objects exist, and appends Quarry's commit.
 func TestOpenDataset_ExistingHeadKeepsItsComponents(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
@@ -264,7 +263,7 @@ func TestOpenDataset_ExistingHeadKeepsItsComponents(t *testing.T) {
 		{"uncompressed without a checksum", false, nil, "noop", "", 2},
 		{"zstd without a checksum", false, []lode.DatasetOption{lode.WithCompressor(lode.Zstd())}, "zstd", "", 2},
 		{"gzip with CRC32C", false, []lode.DatasetOption{lode.WithCompressor(lode.Gzip()), lode.WithChecksum(lode.CRC32C())}, "gzip", "crc32c", 2},
-		{"a staged first head, uncompressed", true, nil, "noop", "", 1},
+		{"a staged first head, uncompressed", true, nil, "noop", "", 2},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

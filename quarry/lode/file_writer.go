@@ -46,9 +46,10 @@ const recoveryTimeout = 10 * time.Second
 func (c *LodeClient) PutFile(ctx context.Context, filename, contentType string, data []byte) error {
 	prefix := SidecarFilesPrefix(c.config)
 	key := collapseSidecarSlashes(prefix) + filename
-	// Lode takes ".../segments/<name>/manifest.json" for a snapshot's manifest,
-	// and its listing would then fail for every run of the dataset.
-	if segs := strings.Split(key, "/"); segs[len(segs)-1] == "manifest.json" && segs[len(segs)-3] == "segments" {
+	// Lode takes ".../segments/<name>/manifest.json" and
+	// ".../segments/<name>/reference" for snapshot metadata, which would fail
+	// listings under the partition.
+	if isReservedSnapshotKey(key) {
 		return WrapWriteError(fmt.Errorf("%s: %w: the key is reserved for a snapshot", key, lode.ErrInvalidPath), key)
 	}
 	if !c.reserveFilename(filename) {
@@ -181,6 +182,15 @@ func collapseSidecarSlashes(key string) string {
 		key = strings.ReplaceAll(key, "//", "/")
 	}
 	return key
+}
+
+func isReservedSnapshotKey(key string) bool {
+	segs := strings.Split(key, "/")
+	if len(segs) < 3 || segs[len(segs)-3] != "segments" {
+		return false
+	}
+	leaf := segs[len(segs)-1]
+	return leaf == "manifest.json" || leaf == "reference"
 }
 
 // SidecarFilesPrefix is the key prefix of the run's sidecar files. Its

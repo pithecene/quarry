@@ -15,6 +15,7 @@ import (
 
 	"github.com/pithecene/lode/lode"
 
+	"github.com/pithecene/quarry/iox"
 	qlode "github.com/pithecene/quarry/lode"
 	"github.com/pithecene/quarry/reader"
 	"github.com/pithecene/quarry/types"
@@ -385,7 +386,7 @@ func TestPrune_LeavesAmbiguousSidecarsWithoutSnapshots(t *testing.T) {
 type stuckManifests struct{ lode.RangeStore }
 
 func (s stuckManifests) Delete(ctx context.Context, path string) error {
-	if strings.Contains(path, "/event_type=") && strings.HasSuffix(path, "/manifest.json") {
+	if strings.Contains(path, "/event_type=") && (strings.HasSuffix(path, "/manifest.json") || strings.HasSuffix(path, "/reference")) {
 		return errors.New("delete stopped")
 	}
 	return s.RangeStore.Delete(ctx, path)
@@ -580,18 +581,29 @@ func TestPrune_KeepsASnapshotCommittedAfterThePreview(t *testing.T) {
 	}
 }
 
+func canonicalManifestOfRun(t *testing.T, f *fixture, cfg qlode.Config) string {
+	t.Helper()
+	for _, k := range f.keys(cfg) {
+		if rest, ok := strings.CutSuffix(k, "/reference"); ok {
+			if idx := strings.LastIndex(rest, "/segments/"); idx >= 0 {
+				return "datasets/quarry/segments/" + rest[idx+len("/segments/"):] + "/manifest.json"
+			}
+		}
+		if strings.HasSuffix(k, "/manifest.json") {
+			return k
+		}
+	}
+	t.Fatalf("no manifest or reference found for %s", cfg.RunID)
+	return ""
+}
+
 // A sidecar inventory in another shape names files that cannot be found, so
 // the run is kept rather than losing them.
 func TestPrune_KeepsARunWithAMalformedSidecarInventory(t *testing.T) {
 	t.Parallel()
 	f, cfgs := seed(t)
 	ctx := t.Context()
-	var manifest string
-	for _, k := range f.keys(cfgs["failed"]) {
-		if strings.HasSuffix(k, "/manifest.json") {
-			manifest = k
-		}
-	}
+	manifest := canonicalManifestOfRun(t, f, cfgs["failed"])
 	rc, err := f.store.Get(ctx, manifest)
 	if err != nil {
 		t.Fatalf("get: %v", err)
@@ -665,12 +677,15 @@ func TestAgeSince_Deadline(t *testing.T) {
 	}
 }
 
-// dropIndex deletes the run's partition manifests and returns the count.
+// dropIndex deletes index-complete.json and the run's partition entries, returning the count.
 func (f *fixture) dropIndex(cfg qlode.Config) int {
 	f.t.Helper()
+	if err := f.store.Delete(f.t.Context(), "datasets/quarry/index-complete.json"); err != nil && !errors.Is(err, lode.ErrNotFound) {
+		f.t.Fatal(err)
+	}
 	n := 0
 	for _, k := range f.keys(cfg) {
-		if strings.HasSuffix(k, "/manifest.json") {
+		if strings.HasSuffix(k, "/manifest.json") || strings.HasSuffix(k, "/reference") {
 			n++
 			if err := f.store.Delete(f.t.Context(), k); err != nil {
 				f.t.Fatal(err)
@@ -723,8 +738,11 @@ func TestPrune_PartlyIncompleteIndex(t *testing.T) {
 	cfg := cfgs["failed"]
 	f.write(runSpec{source: "src", runID: cfg.RunID, day: oldDay, again: true})
 	f.write(runSpec{source: "src", runID: "r9", day: recentDay, outcome: types.OutcomeSuccess})
+	if err := f.store.Delete(t.Context(), "datasets/quarry/index-complete.json"); err != nil && !errors.Is(err, lode.ErrNotFound) {
+		t.Fatal(err)
+	}
 	for _, k := range f.keys(cfg) {
-		if strings.HasSuffix(k, "/manifest.json") {
+		if strings.HasSuffix(k, "/manifest.json") || strings.HasSuffix(k, "/reference") {
 			if err := f.store.Delete(t.Context(), k); err != nil {
 				t.Fatal(err)
 			}
@@ -747,39 +765,79 @@ func TestPrune_PartlyIncompleteIndex(t *testing.T) {
 func TestPrune_KeepsALateCommitWithoutSomeManifests(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name string
-		// dropped picks the late commit's manifests to delete.
-		dropped func(key string) bool
+		name          string
+		partitionOnly bool
 	}{
-		{"without its index", func(k string) bool { return strings.Contains(k, "/partitions/") }},
-		{"with partition manifests alone", func(k string) bool { return !strings.Contains(k, "/partitions/") }},
+		{"without its index", false},
+		{"with partition manifests alone", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, cfgs := seed(t)
 			cfg := cfgs["failed"]
-			manifests := func() []string {
+			if err := f.store.Delete(t.Context(), "datasets/quarry/index-complete.json"); err != nil {
+				t.Fatal(err)
+			}
+			allKeys := func() []string {
 				t.Helper()
 				keys, err := f.store.List(t.Context(), "datasets/quarry/")
 				if err != nil {
 					t.Fatal(err)
 				}
-				return slices.DeleteFunc(keys, func(k string) bool { return !strings.HasSuffix(k, "/manifest.json") })
+				return keys
 			}
 			store := &commitDuring{RangeStore: f.store}
 			store.commit = func() {
-				before := manifests()
+				before := allKeys()
 				f.write(runSpec{source: "src", runID: "r1", day: oldDay, again: true})
 				dropped := 0
-				for _, k := range manifests() {
-					if !slices.Contains(before, k) && tc.dropped(k) {
+				for _, k := range allKeys() {
+					if slices.Contains(before, k) {
+						continue
+					}
+					if !tc.partitionOnly && strings.HasSuffix(k, "/reference") {
 						if err := f.store.Delete(t.Context(), k); err != nil {
+							t.Error(err)
+						}
+						dropped++
+					}
+					if tc.partitionOnly && strings.HasSuffix(k, "/reference") {
+						rest := strings.TrimSuffix(k, "/reference")
+						idx := strings.LastIndex(rest, "/segments/")
+						id := rest[idx+len("/segments/"):]
+						canon := "datasets/quarry/segments/" + id + "/manifest.json"
+						rc, gErr := f.store.Get(t.Context(), canon)
+						if gErr != nil {
+							t.Error(gErr)
+							continue
+						}
+						raw, rErr := io.ReadAll(rc)
+						iox.DiscardClose(rc)
+						if rErr != nil {
+							t.Error(rErr)
+							continue
+						}
+						v12 := strings.NewReplacer(
+							`"format_version":"1.3.0"`, `"format_version":"1.2.0"`,
+							`"format_version": "1.3.0"`, `"format_version": "1.2.0"`,
+							`"publication_protocol":"index-first-v1",`, ``,
+							`"publication_protocol": "index-first-v1",`, ``,
+							`"partition_index":"complete",`, ``,
+							`"partition_index": "complete",`, ``,
+						).Replace(string(raw))
+						if err := f.store.Put(t.Context(), rest+"/manifest.json", strings.NewReader(v12)); err != nil {
+							t.Error(err)
+						}
+						if err := f.store.Delete(t.Context(), k); err != nil {
+							t.Error(err)
+						}
+						if err := f.store.Delete(t.Context(), canon); err != nil {
 							t.Error(err)
 						}
 						dropped++
 					}
 				}
 				if dropped == 0 {
-					t.Error("the late commit lost no manifest")
+					t.Error("the late commit lost no manifest or reference")
 				}
 				f.write(runSpec{source: "src", runID: "r5", day: recentDay, outcome: types.OutcomeSuccess})
 			}
@@ -812,8 +870,11 @@ func TestPrune_SnapshotWithoutData(t *testing.T) {
 	f.write(runSpec{source: "src", runID: "r2", day: recentDay, outcome: types.OutcomeSuccess})
 	// Every partition manifest and data object of the run goes, and each canonical
 	// manifest that names them stays.
+	if err := f.store.Delete(t.Context(), "datasets/quarry/index-complete.json"); err != nil {
+		t.Fatal(err)
+	}
 	for _, k := range f.keys(cfg) {
-		if strings.HasSuffix(k, "/manifest.json") || strings.Contains(k, "/data/") {
+		if strings.HasSuffix(k, "/manifest.json") || strings.HasSuffix(k, "/reference") || strings.Contains(k, "/data/") {
 			if err := f.store.Delete(t.Context(), k); err != nil {
 				t.Fatal(err)
 			}
@@ -868,25 +929,41 @@ func (s *manifestGets) Get(ctx context.Context, p string) (io.ReadCloser, error)
 // however many runs the prune removes.
 func TestPrune_LoadsEachManifestOnce(t *testing.T) {
 	t.Parallel()
-	for _, dryRun := range []bool{true, false} {
-		t.Run(fmt.Sprintf("dry run %t", dryRun), func(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		unmigrated bool
+		dryRun     bool
+		wantLoads  int
+	}{
+		{"index-complete dry run skips untouched manifests", false, true, 0},
+		{"index-complete live prune skips untouched manifests", false, false, 0},
+		{"unmigrated dry run loads untouched manifest once", true, true, 1},
+		{"unmigrated live prune loads untouched manifest once", true, false, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			f := newFixture(t)
 			for _, id := range []string{"r1", "r2", "r3"} {
 				f.write(runSpec{source: "src", runID: id, day: oldDay, outcome: types.OutcomeScriptError})
 			}
-			f.write(runSpec{source: "src", runID: "r5", day: recentDay, outcome: types.OutcomeSuccess})
+			r5Cfg := f.write(runSpec{source: "src", runID: "r5", day: recentDay, outcome: types.OutcomeSuccess})
 			f.write(runSpec{source: "src", runID: "r6", day: recentDay, outcome: types.OutcomeSuccess})
-			store := &manifestGets{RangeStore: f.store, match: "run_id=r5/"}
+			r5Manifest := canonicalManifestOfRun(t, f, r5Cfg)
+			if tc.unmigrated {
+				if err := f.store.Delete(t.Context(), "datasets/quarry/index-complete.json"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			store := &manifestGets{RangeStore: f.store, match: r5Manifest}
 			factory := func() (lode.RangeStore, error) { return store, nil }
-			report, err := Prune(t.Context(), "quarry", factory, Options{Policy: Policy{Failed: days(7)}, DryRun: dryRun, Now: now})
+			report, err := Prune(t.Context(), "quarry", factory, Options{Policy: Policy{Failed: days(7)}, DryRun: tc.dryRun, Now: now})
 			if err != nil {
 				t.Fatalf("Prune: %v", err)
 			}
 			if got := outcomes(report); got != "[r1:pruned r2:pruned r3:pruned]" {
-				t.Fatalf("dry run %t: runs = %s (%+v), want three pruned", dryRun, got, report.Runs)
+				t.Fatalf("runs = %s (%+v), want three pruned", got, report.Runs)
 			}
-			if store.n != 1 {
-				t.Fatalf("r5's manifest loaded %d times, want once", store.n)
+			if store.n != tc.wantLoads {
+				t.Fatalf("r5's manifest loaded %d times, want %d", store.n, tc.wantLoads)
 			}
 		})
 	}
