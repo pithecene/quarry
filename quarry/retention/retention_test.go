@@ -833,6 +833,9 @@ func TestPrune_KeepsALateCommitWithoutSomeManifests(t *testing.T) {
 						if err := f.store.Delete(t.Context(), canon); err != nil {
 							t.Error(err)
 						}
+						if err := f.store.Delete(t.Context(), "datasets/quarry/index-complete.json"); err != nil {
+							t.Error(err)
+						}
 						dropped++
 					}
 				}
