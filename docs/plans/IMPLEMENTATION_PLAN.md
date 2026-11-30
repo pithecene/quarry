@@ -13,8 +13,8 @@ Quarry’s core principle:
 
 Scripts and executors remain **policy-agnostic**.
 
-## Current Status (as of v0.20.4)
-- Latest release: v0.20.4 (see CHANGELOG.md).
+## Current Status (as of v0.21.0)
+- Latest release: v0.21.0 (see CHANGELOG.md).
 - Phases 0–5 complete. Phase 6 (dogfooding) in progress.
 - The implementation gaps identified in the earlier readiness assessment are
   resolved; v1.0 qualification and sign-off remain open (see
@@ -46,6 +46,10 @@ Scripts and executors remain **policy-agnostic**.
   later reads list a run's partition manifests, so that it sees a late commit
   of a writer before canonical manifests. The benchmark guide records the
   prune dry run on 14,834 snapshots as a regression baseline.
+- v0.21.0 moves to Lode v0.19.0 (manifest format `1.3.0`, `"index-first-v1"`),
+  reads and prunes each run through Lode's partition reference index when
+  `IndexComplete` holds (with unfiltered fallback on `ErrIndexIncomplete`), and
+  adds `--read-timeout` to `stats metrics`.
 
 ---
 

@@ -9,6 +9,15 @@ and Quarry adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+---
+
+## [0.21.0] - 2026-11-29
+
+### Changed
+
+- **Run reads and prunes use Lode's partition reference index**: Quarry now requires Lode v0.19.0. On an index-complete dataset, `list events`, the SDK's `readRun`, the artifact commands, `inspect run`, and `quarry prune` read only the selected run's partition references and canonical manifests (`RequireComplete`). When Lode reports `ErrIndexIncomplete`, Quarry falls back to Lode's unfiltered snapshot listing so reads and prunes see every committed snapshot. `CONTRACT_LODE.md` § Run Contents states the rule.
+- **New dataset commits write manifest format `1.3.0`**: Quarry reads `1.0.0`, `1.1.0`, and `1.2.0` datasets in place, while new commits write Lode manifest format `1.3.0` (`"index-first-v1"`), which Quarry v0.20.4 and earlier reject. Before running Lode's `maintain.MigrateIndexFirst` on an existing dataset, stop and exclude all pre-v0.21.0 Quarry writers and prunes. Otherwise, cut over to a new dataset. After migration, run `inspect.VerifyDataset` to confirm `Healthy()` and `IndexComplete`.
+
 ### Fixed
 
 - **`stats metrics` takes `--read-timeout`**: the command bounded its whole read of storage at 30 seconds, and no flag changed that bound. Without `--run-id`, a dataset of 96,545 snapshots failed after 30 seconds on every attempt. The command now takes `--read-timeout` with the five-minute default of `list runs`. `CONTRACT_CLI.md` § `stats metrics` states the flag.
@@ -934,7 +943,8 @@ and Quarry adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 <!-- jscpd:ignore-start -->
 
-[Unreleased]: https://github.com/pithecene/quarry/compare/v0.20.4...HEAD
+[Unreleased]: https://github.com/pithecene/quarry/compare/v0.21.0...HEAD
+[0.21.0]: https://github.com/pithecene/quarry/compare/v0.20.4...v0.21.0
 [0.20.4]: https://github.com/pithecene/quarry/compare/v0.20.3...v0.20.4
 [0.20.3]: https://github.com/pithecene/quarry/compare/v0.20.2...v0.20.3
 [0.20.2]: https://github.com/pithecene/quarry/compare/v0.20.1...v0.20.2
