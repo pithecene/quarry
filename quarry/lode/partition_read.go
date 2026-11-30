@@ -22,6 +22,10 @@ func recordCodec() lode.Codec[lode.D] { return lode.JSONL[lode.D]() }
 // passes and every Quarry view expects.
 func layout() lode.ComponentOption { return lode.WithLayout(lode.Hive(partitionKeys...)) }
 
+// datasetMaxConcurrency bounds in-flight store reads on each Lode root handle
+// so concurrent run readers do not provoke object-store throttling.
+const datasetMaxConcurrency = 64
+
 // OpenDataset opens the dataset over store for writing with the settings
 // every Quarry writer shares (CONTRACT_LODE.md §Writer Settings): the Hive
 // layout, the JSONL codec, bounded commit retry, and the compressor and
@@ -35,7 +39,7 @@ func OpenDataset(ctx context.Context, dataset string, store lode.Store, opts ...
 	if err != nil {
 		return nil, err
 	}
-	return lode.Open(lode.Use(store)).Records(ctx, lode.DatasetID(dataset), recordCodec(), settings...)
+	return lode.Open(lode.Use(store), lode.WithMaxConcurrency(datasetMaxConcurrency)).Records(ctx, lode.DatasetID(dataset), recordCodec(), settings...)
 }
 
 // OpenView opens a read-only view of the dataset over store, so reads come
@@ -44,7 +48,7 @@ func OpenDataset(ctx context.Context, dataset string, store lode.Store, opts ...
 // lode.ErrNotFound when the dataset has no snapshot and
 // lode.ErrSettingsMismatch when the dataset records another layout.
 func OpenView(ctx context.Context, dataset string, store lode.ObjectStore) (*lode.RecordView[lode.D], error) {
-	return lode.OpenReadOnly(lode.Use(store)).Records(ctx, lode.DatasetID(dataset), recordCodec(), layout())
+	return lode.OpenReadOnly(lode.Use(store), lode.WithMaxConcurrency(datasetMaxConcurrency)).Records(ctx, lode.DatasetID(dataset), recordCodec(), layout())
 }
 
 // OpenViewAt opens a read-only view of the dataset over store at one
@@ -57,7 +61,7 @@ func OpenView(ctx context.Context, dataset string, store lode.ObjectStore) (*lod
 // lode.ErrInvalidArgument when the ID is not one path segment, and
 // lode.ErrSettingsMismatch when the snapshot records another layout.
 func OpenViewAt(ctx context.Context, dataset string, store lode.ObjectStore, snapshot lode.SnapshotID) (*lode.RecordView[lode.D], error) {
-	return lode.OpenReadOnly(lode.Use(store)).Records(ctx, lode.DatasetID(dataset), recordCodec(), layout(), lode.WithAnchor(snapshot))
+	return lode.OpenReadOnly(lode.Use(store), lode.WithMaxConcurrency(datasetMaxConcurrency)).Records(ctx, lode.DatasetID(dataset), recordCodec(), layout(), lode.WithAnchor(snapshot))
 }
 
 // ReadPartitionRecords returns every record stored in one partition, across

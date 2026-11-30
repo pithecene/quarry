@@ -286,17 +286,7 @@ func TestRebuildRunRecords_IncompleteIndex(t *testing.T) {
 	store := lode.NewMemory()
 	factory := sharedFactory(store)
 	cfg := writeLegacyRun(t, factory, "src", "r1", types.EventTypeItem, types.EventTypeRunComplete)
-	keys, err := store.List(t.Context(), "datasets/quarry/partitions/")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, k := range keys {
-		if strings.HasSuffix(k, "/manifest.json") {
-			if err := store.Delete(t.Context(), k); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
+	dropAllPartitionIndexes(t, store)
 	report := rebuild(t, factory, false)
 	if report.StartsWritten != 1 || report.EndsWritten != 1 || !hasKey(t, factory, RunRecordDir(cfg)+EndRecordName) {
 		t.Fatalf("report = %+v, want a start and an end record", report)
@@ -314,17 +304,22 @@ func TestRebuildRunRecords_TakesFactsFromObjects(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, k := range keys {
-		if !strings.HasSuffix(k, "/manifest.json") {
+		if !strings.HasSuffix(k, "/manifest.json") && !strings.HasSuffix(k, "/reference") {
 			continue
 		}
 		rc, err := store.Get(t.Context(), k)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := store.Put(t.Context(), strings.Replace(k, "event_type=run_complete", "event_type=metrics", 1), rc); err != nil {
+		body, err := io.ReadAll(rc)
+		iox.DiscardClose(rc)
+		if err != nil {
 			t.Fatal(err)
 		}
-		iox.DiscardClose(rc)
+		moved := strings.Replace(string(body), "event_type=run_complete", "event_type=metrics", 1)
+		if err := store.Put(t.Context(), strings.Replace(k, "event_type=run_complete", "event_type=metrics", 1), strings.NewReader(moved)); err != nil {
+			t.Fatal(err)
+		}
 	}
 	report, err := RebuildRunRecords(t.Context(), "partitions", sharedFactory(store), RebuildOptions{})
 	if err != nil || report.StartsWritten != 1 || report.EndsWritten != 1 {
@@ -351,7 +346,7 @@ func TestRebuildRunRecords_RefusesAnotherLayout(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, k := range keys {
-				if strings.Contains(k, "event_type=item/") && strings.HasSuffix(k, "/manifest.json") {
+				if strings.Contains(k, "event_type=item/") && (strings.HasSuffix(k, "/manifest.json") || strings.HasSuffix(k, "/reference")) {
 					rc, err := store.Get(t.Context(), k)
 					if err != nil {
 						t.Fatal(err)

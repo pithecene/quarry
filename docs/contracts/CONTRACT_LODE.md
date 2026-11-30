@@ -172,26 +172,32 @@ Record Schema). The runtime writes no chunk record.
 
 ### Run Contents
 
-- Quarry MUST determine a run's stored contents from Lode's unfiltered listing
-  of committed manifests. A snapshot belongs to the run when it holds an object
-  under the run's partition prefix.
-- A partition's listing can omit a committed snapshot whose partition index is
-  incomplete, as after a process ends between the canonical manifest and the
-  partition manifests. A missing index entry MUST NOT produce a successful
-  partial read, and MUST NOT let a prune remove the run's records while one of
-  its committed snapshots remains.
+- On a dataset whose partition index is complete (`IndexComplete`), Quarry
+  determines a run's stored contents from Lode's partition-scoped `Manifests`
+  listing with `RequireComplete`, reading only the run's partition references
+  and canonical manifests. A snapshot belongs to the run when it holds an
+  object under the run's partition prefix.
+- When Lode reports `ErrIndexIncomplete` (a dataset whose partition index can
+  omit a committed snapshot), Quarry MUST determine the run's stored contents
+  from Lode's unfiltered listing of committed manifests. A missing index entry
+  MUST NOT produce a successful partial read, and MUST NOT let a prune remove
+  the run's records while one of its committed snapshots remains.
 - The rule covers events, artifacts, the sidecar inventory of snapshots,
   `index rebuild`, and prune. Reads repair nothing. `Dataset.Sweep`, which a
   prune runs when given a grace period, restores the index of a snapshot whose
   data objects remain.
-- An unfiltered listing lists the dataset and reads one manifest of each of its
-  snapshots, so the cost of reading one run grows with the dataset. Opening an
-  artifact through its commit index entry needs no listing.
-- A prune MUST NOT repeat that listing for each run it reads. Each of its
-  reads of a run, before and after the run's expiry, MUST still find every
-  snapshot of the run that committed before the read, as a new unfiltered
-  listing would, and MUST stop with Lode's `ErrRemoved` once the dataset is
-  removed. Neither gives an atomic view of the dataset.
+- An index-complete partition listing reads only the run's partition prefix and
+  its snapshots' manifests; an unfiltered fallback listing lists the dataset
+  and reads one manifest of each of its snapshots. Opening an artifact through
+  its commit index entry needs no listing.
+- On an index-complete dataset, a prune reads only each selected run's
+  partition, before and after the run's expiry, and stops with Lode's
+  `ErrRemoved` once the dataset is removed. On a dataset without a complete
+  index, a prune MUST NOT repeat the unfiltered listing for each run it reads:
+  each of its reads of a run MUST still find every snapshot of the run that
+  committed before the read, as a new unfiltered listing would, and MUST stop
+  with Lode's `ErrRemoved` once the dataset is removed. Neither gives an
+  atomic view of the dataset.
   A snapshot that a writer before canonical manifests commits with partition
   manifests alone counts when one of its partition manifests lies under the
   run's prefix. The ingestion engine writes one run per snapshot, so its
@@ -473,10 +479,12 @@ codec, the dataset's compressor and checksum, and Lode's default path names.
   verifies the stored bytes at the end of the object. A mismatch fails the
   read with Lode's `ErrChecksumMismatch`.
 
-- Lode writes dataset manifests in format 1.2.0 and records the ordered
-  partition keys and path layout. On open, Lode compares a writer's settings
-  with the dataset's persisted settings and returns `ErrSettingsMismatch`
-  before the writer can write with different settings.
+- Lode writes dataset manifests in format 1.3.0 (`index-first-v1`) and records
+  the ordered partition keys, publication protocol, and path layout. Quarry
+  bounds concurrent store reads per Lode root handle with `WithMaxConcurrency`.
+  On open, Lode compares a writer's settings with the dataset's persisted
+  settings and returns `ErrSettingsMismatch` before the writer can write with
+  different settings.
 - Opening a writer reads the dataset's head, so constructing a client
   performs storage reads and takes a context.
 - Readers open read-only views with the writers' Hive layout, passed with

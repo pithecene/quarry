@@ -2,11 +2,13 @@ package reader
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -611,16 +613,21 @@ func TestFindRun_RejectsEndRecordOfAnotherRun(t *testing.T) {
 	}
 }
 
-// dropIndex deletes the first n partition manifests of the run.
+// dropIndex deletes index-complete.json and the first n partition entries of the run.
 func (f *fixture) dropIndex(runID, eventType string, n int) {
 	f.t.Helper()
+	if n > 0 {
+		if err := f.store.Delete(f.t.Context(), "datasets/quarry/index-complete.json"); err != nil && !errors.Is(err, lode.ErrNotFound) {
+			f.t.Fatal(err)
+		}
+	}
 	keys, err := f.store.List(f.t.Context(), "datasets/quarry/partitions/")
 	if err != nil {
 		f.t.Fatal(err)
 	}
 	slices.Sort(keys)
 	for _, k := range keys {
-		if n > 0 && strings.Contains(k, "/run_id="+runID+"/event_type="+eventType+"/") && strings.HasSuffix(k, "/manifest.json") {
+		if n > 0 && strings.Contains(k, "/run_id="+runID+"/event_type="+eventType+"/") && (strings.HasSuffix(k, "/manifest.json") || strings.HasSuffix(k, "/reference")) {
 			n--
 			if err := f.store.Delete(f.t.Context(), k); err != nil {
 				f.t.Fatal(err)
@@ -628,7 +635,7 @@ func (f *fixture) dropIndex(runID, eventType string, n int) {
 		}
 	}
 	if n != 0 {
-		f.t.Fatalf("%d partition manifests of %s too few", n, runID)
+		f.t.Fatalf("%d partition entries of %s too few", n, runID)
 	}
 }
 
@@ -690,5 +697,77 @@ func TestListArtifacts_IncompleteIndex(t *testing.T) {
 		t.Fatalf("OpenArtifact: %v", err)
 	} else if b, err := io.ReadAll(rd); err != nil || string(b) != "x" {
 		t.Fatalf("bytes = %q, %v", b, err)
+	}
+}
+
+type concurrencyMeterStore struct {
+	lode.RangeStore
+	inFlight  atomic.Int64
+	peak      atomic.Int64
+	startGets atomic.Int64
+}
+
+func (s *concurrencyMeterStore) Get(ctx context.Context, path string) (io.ReadCloser, error) {
+	if strings.HasSuffix(path, "/start.json") {
+		s.startGets.Add(1)
+	}
+	cur := s.inFlight.Add(1)
+	for {
+		old := s.peak.Load()
+		if cur <= old || s.peak.CompareAndSwap(old, cur) {
+			break
+		}
+	}
+	time.Sleep(250 * time.Microsecond)
+	defer s.inFlight.Add(-1)
+	return s.RangeStore.Get(ctx, path)
+}
+
+func TestListRuns_ConcurrentPrefetchAndBoundedLookahead(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	mem := lode.NewMemory()
+	day := time.Date(2026, 10, 21, 1, 0, 0, 0, time.UTC)
+	for i := range 48 {
+		runID := fmt.Sprintf("r-%03d", i)
+		cfg := qlode.Config{Dataset: "quarry", Source: "src", Category: "cat", Day: "2026-10-21", RunID: runID}
+		c, err := qlode.NewLodeClientWithFactory(ctx, cfg, lode.Use(mem))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.WriteStartRecord(ctx, &types.RunMeta{RunID: runID, Attempt: 1}, day, nil); err != nil {
+			t.Fatal(err)
+		}
+		outcome := types.OutcomeSuccess
+		term := types.EventTypeRunComplete
+		if i%2 == 1 {
+			outcome = types.OutcomeScriptError
+			term = types.EventTypeRunError
+		}
+		if err := c.WriteEndRecord(ctx, qlode.RunEnd{EndedAt: day.Add(time.Minute), Outcome: outcome, Terminal: term, EventCount: 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	meter := &concurrencyMeterStore{RangeStore: mem}
+	rd, err := New("quarry", lode.Use[lode.RangeStore](meter))
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, err := rd.ListRuns(ctx, Selector{Source: "src"}, ListOptions{State: StateFailed, Limit: 3})
+	if err != nil {
+		t.Fatalf("ListRuns: %v", err)
+	}
+	if got := fmt.Sprint(runIDs(page)); got != "[r-001 r-003 r-005]" {
+		t.Fatalf("page runs = %s, want [r-001 r-003 r-005]", got)
+	}
+	if page.Next != "datasets/quarry/runs/src/cat/2026-10-21/r-005/start.json" {
+		t.Fatalf("page.Next = %q", page.Next)
+	}
+	if peak := meter.peak.Load(); peak < 2 || peak > runReadConcurrency {
+		t.Fatalf("peak in-flight Gets = %d, want [2..%d]", peak, runReadConcurrency)
+	}
+	if startGets := meter.startGets.Load(); startGets >= 48 {
+		t.Fatalf("startGets = %d, want bounded early stop (< 48)", startGets)
 	}
 }

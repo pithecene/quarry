@@ -26,11 +26,18 @@ type manifestLister interface {
 }
 
 // RunSnapshots returns every committed snapshot that holds an object under
-// prefix, in Lode's listing order. It lists the dataset without a partition, because a
-// partition's listing omits a snapshot whose partition index is incomplete
-// (CONTRACT_LODE.md §Run Contents). Each call reads one manifest of each
-// snapshot in the dataset. A dataset without snapshots holds none.
+// prefix, in snapshot ID order. When prefix names a partition path and the
+// dataset's partition index is complete, it lists only that partition with
+// RequireComplete; when Lode reports ErrIndexIncomplete (an unmigrated
+// dataset), it falls back to Lode's unfiltered manifest listing
+// (CONTRACT_LODE.md §Run Contents). A dataset without snapshots holds none.
 func RunSnapshots(ctx context.Context, ds manifestLister, prefix string) ([]*lode.Snapshot, error) {
+	if part, ok := parseRunPartition(prefix); ok {
+		snapshots, complete, err := indexedRunSnapshots(ctx, ds, part, prefix)
+		if err != nil || complete {
+			return snapshots, err
+		}
+	}
 	var out []*lode.Snapshot
 	for loaded, err := range ds.Manifests(ctx, lode.PartitionPath{}, lode.ManifestListOptions{Prefetch: listPrefetch}) {
 		if errors.Is(err, lode.ErrNotFound) {
@@ -39,11 +46,43 @@ func RunSnapshots(ctx context.Context, ds manifestLister, prefix string) ([]*lod
 		if err != nil {
 			return nil, WrapReadError(err, prefix)
 		}
-		if holdsPrefix(loaded.Manifest, prefix) {
+		if prefix == "" || holdsPrefix(loaded.Manifest, prefix) {
 			out = append(out, &lode.Snapshot{ID: loaded.Ref.ID, Manifest: loaded.Manifest})
 		}
 	}
 	return out, nil
+}
+
+func parseRunPartition(prefix string) (lode.PartitionPath, bool) {
+	trimmed, ok := strings.CutSuffix(prefix, "/")
+	if !ok || trimmed == "" {
+		return lode.PartitionPath{}, false
+	}
+	part, err := lode.ParsePartitionPath(trimmed)
+	return part, err == nil
+}
+
+func indexedRunSnapshots(ctx context.Context, ds manifestLister, part lode.PartitionPath, prefix string) ([]*lode.Snapshot, bool, error) {
+	var out []*lode.Snapshot
+	seen := map[lode.SnapshotID]bool{}
+	for loaded, err := range ds.Manifests(ctx, part, lode.ManifestListOptions{Prefetch: listPrefetch, RequireComplete: true}) {
+		if errors.Is(err, lode.ErrIndexIncomplete) {
+			return nil, false, nil
+		}
+		if errors.Is(err, lode.ErrNotFound) {
+			return nil, true, nil
+		}
+		if err != nil {
+			return nil, false, WrapReadError(err, prefix)
+		}
+		if seen[loaded.Ref.ID] || !holdsPrefix(loaded.Manifest, prefix) {
+			continue
+		}
+		seen[loaded.Ref.ID] = true
+		out = append(out, &lode.Snapshot{ID: loaded.Ref.ID, Manifest: loaded.Manifest})
+	}
+	slices.SortFunc(out, func(a, b *lode.Snapshot) int { return strings.Compare(string(a.ID), string(b.ID)) })
+	return out, true, nil
 }
 
 // ReadSnapshotRecords returns the records that the snapshots store under
@@ -114,6 +153,12 @@ func NewInventory(dataset string, store lode.Store, ds snapshotLoader) *Inventor
 // which read first found each snapshot.
 func (inv *Inventory) RunSnapshots(ctx context.Context, prefix string) ([]*lode.Snapshot, error) {
 	if inv.held == nil {
+		if part, ok := parseRunPartition(prefix); ok {
+			snapshots, complete, err := indexedRunSnapshots(ctx, inv.ds, part, prefix)
+			if err != nil || complete {
+				return snapshots, err
+			}
+		}
 		return inv.first(ctx, prefix)
 	}
 	listed, err := inv.refresh(ctx)

@@ -3,6 +3,7 @@ package lode
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"slices"
 	"strings"
@@ -147,8 +148,10 @@ func TestQueryRunDetails_ResolvesOwnersAtTheirSnapshot(t *testing.T) {
 			headReads++
 		}
 	}
-	if headReads != 2 {
-		t.Errorf("read the head snapshot %s %d times, want twice, by the details view and the inventory: %v", head.ID, headReads, counted.gets)
+	// Under selective retrieval, OpenView reads the head (run-z) once and
+	// RunSnapshots for run-a skips run-z's manifest completely.
+	if headReads != 1 {
+		t.Errorf("read the head snapshot %s %d times, want once (at OpenView only): %v", head.ID, headReads, counted.gets)
 	}
 }
 
@@ -302,20 +305,28 @@ func TestQueryRunDetails_IncompleteIndex(t *testing.T) {
 	if _, err := client.dataset.Write(t.Context(), []lode.D{record}, map[string]any{MetadataKeySidecarFiles: []SidecarFileRef{ref}}); err != nil {
 		t.Fatal(err)
 	}
+	dropAllPartitionIndexes(t, store)
+	details, err := QueryRunDetails(t.Context(), sharedFactory(store), cfg)
+	if err != nil || len(details.SidecarFiles) != 1 || details.SidecarFiles[0] != ref {
+		t.Fatalf("details = %+v, %v; want the one file", details, err)
+	}
+}
+
+func dropAllPartitionIndexes(t *testing.T, store lode.Store) {
+	t.Helper()
+	if err := store.Delete(t.Context(), "datasets/quarry/index-complete.json"); err != nil && !errors.Is(err, lode.ErrNotFound) {
+		t.Fatal(err)
+	}
 	keys, err := store.List(t.Context(), "datasets/quarry/partitions/")
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, k := range keys {
-		if strings.HasSuffix(k, "/manifest.json") {
+		if strings.HasSuffix(k, "/manifest.json") || strings.HasSuffix(k, "/reference") {
 			if err := store.Delete(t.Context(), k); err != nil {
 				t.Fatal(err)
 			}
 		}
-	}
-	details, err := QueryRunDetails(t.Context(), sharedFactory(store), cfg)
-	if err != nil || len(details.SidecarFiles) != 1 || details.SidecarFiles[0] != ref {
-		t.Fatalf("details = %+v, %v; want the one file", details, err)
 	}
 }
 
@@ -344,10 +355,12 @@ func TestPutFile_RefusesAManifestKey(t *testing.T) {
 	}{
 		{"a/segments", "manifest.json", true},
 		{"a/segments/", "manifest.json", true},
+		{"a/segments", "reference", true},
 		{"a/segments", "other.json", false},
 		{"segments", "manifest.json", false},
 		{"a", "manifest.json", false},
 		{"a", "segments/files/manifest.json", true},
+		{"a", "segments/files/reference", true},
 	} {
 		store := lode.NewMemory()
 		client := committedClient(t, store, tc.runID)
@@ -364,14 +377,18 @@ func TestPutFile_RefusesAManifestKey(t *testing.T) {
 // with that key, rather than leaving a partial inventory.
 func TestRunSnapshots_ReportsAFileAtAManifestKey(t *testing.T) {
 	t.Parallel()
-	store := lode.NewMemory()
-	client := committedClient(t, store, "run-a")
-	key := "datasets/quarry/partitions/source=src/category=raw/day=2026-10-22/run_id=a/segments/files/manifest.json"
-	if err := store.Put(t.Context(), key, strings.NewReader("{}")); err != nil {
-		t.Fatal(err)
-	}
-	got, err := RunSnapshots(t.Context(), client.dataset, PartitionPrefix(client.config))
-	if err == nil || got != nil || !strings.Contains(err.Error(), key) {
-		t.Fatalf("RunSnapshots = %v, %v; want an error that names the file", got, err)
+	for _, leaf := range []string{"manifest.json", "reference"} {
+		t.Run(leaf, func(t *testing.T) {
+			store := lode.NewMemory()
+			client := committedClient(t, store, "a")
+			key := "datasets/quarry/partitions/source=src/category=raw/day=2026-10-22/run_id=a/segments/files/" + leaf
+			if err := store.Put(t.Context(), key, strings.NewReader("{}")); err != nil {
+				t.Fatal(err)
+			}
+			got, err := RunSnapshots(t.Context(), client.dataset, PartitionPrefix(client.config))
+			if err == nil || got != nil || !strings.Contains(err.Error(), key) {
+				t.Fatalf("RunSnapshots = %v, %v; want an error that names %s", got, err, key)
+			}
+		})
 	}
 }
