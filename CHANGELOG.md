@@ -15,7 +15,7 @@ and Quarry adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Changed
 
-- **Run reads and prunes use Lode's partition reference index**: Quarry now requires Lode v0.19.0. On an index-complete dataset, `list events`, the SDK's `readRun`, the artifact commands, `inspect run`, and `quarry prune` read only the selected run's partition references and canonical manifests (`RequireComplete`). When Lode reports `ErrIndexIncomplete`, Quarry falls back to Lode's unfiltered snapshot listing so no committed snapshot is missed. `CONTRACT_LODE.md` § Run Contents states the rule.
+- **Run reads and prunes use Lode's partition reference index**: Quarry now requires Lode v0.19.0. On an index-complete dataset, `list events`, the SDK's `readRun`, the artifact commands, `inspect run`, and `quarry prune` read only the selected run's partition references and canonical manifests (`RequireComplete`). When Lode reports `ErrIndexIncomplete`, Quarry falls back to Lode's unfiltered snapshot listing so reads and prunes see every committed snapshot. `CONTRACT_LODE.md` § Run Contents states the rule.
 - **New dataset commits write manifest format `1.3.0`**: Quarry reads `1.0.0`, `1.1.0`, and `1.2.0` datasets in place, while new commits write Lode manifest format `1.3.0` (`"index-first-v1"`), which Quarry v0.20.4 and earlier reject. Before running Lode's `maintain.MigrateIndexFirst` on an existing dataset, stop and exclude all pre-v0.21.0 Quarry writers and prunes. Otherwise, cut over to a new dataset. After migration, run `inspect.VerifyDataset` to confirm `Healthy()` and `IndexComplete`.
 
 ### Fixed
