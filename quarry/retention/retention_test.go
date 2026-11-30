@@ -33,12 +33,12 @@ var (
 
 // fixture writes runs through the real write path into one memory store.
 type fixture struct {
-	t       *testing.T
+	t       testing.TB
 	store   lode.RangeStore
 	factory lode.Factory[lode.RangeStore]
 }
 
-func newFixture(t *testing.T) *fixture {
+func newFixture(t testing.TB) *fixture {
 	store := lode.NewMemory()
 	return &fixture{t: t, store: store, factory: func() (lode.RangeStore, error) { return store, nil }}
 }
