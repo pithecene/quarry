@@ -1,19 +1,19 @@
-# Support Posture — Quarry v0.20.4
+# Support Posture — Quarry v0.21.0
 
-This document defines support expectations for Quarry v0.20.4.
+This document defines support expectations for Quarry v0.21.0.
 
 ---
 
 ## Maturity Level
 
-**v0.20.4 is an early release.** APIs and behaviors may change in subsequent
+**v0.21.0 is an early release.** APIs and behaviors may change in subsequent
 minor versions. Breaking changes will be documented in release notes.
 
 ---
 
 ## Known Issues
 
-_No known functional issues in v0.20.4._
+_No known functional issues in v0.21.0._
 
 ### Open Security Advisories
 
@@ -146,12 +146,12 @@ Quarry uses lockstep versioning:
 Check versions:
 ```bash
 quarry version
-# 0.20.4 (commit: ...)
+# 0.21.0 (commit: ...)
 ```
 
 ---
 
 ## No Warranty
 
-Quarry v0.20.4 is provided "as is" without warranty of any kind.
+Quarry v0.21.0 is provided "as is" without warranty of any kind.
 See LICENSE for details.
