@@ -522,6 +522,188 @@ metrics manifests by both keys, with a test of that tie, before any change
 relies on it. End-record reads stay as they are; bounding them would need an
 order over end records that no existing primitive provides.
 
+### Selective discovery prototype
+
+`selectiveLatestMetrics` in
+[`quarry/lode/metrics_discovery_test.go`](../../quarry/lode/metrics_discovery_test.go)
+is a test-only prototype of the proposed approach. It changes no production
+code, persistent format, or Lode API, and adds no service. It reads end
+records exactly as `QueryLatestMetrics` does. In place of `ds.Snapshots()` it
+calls `IndexComplete`. When that reports true, it calls `ListPartitions`,
+with `Prefix` `source=<escaped source>/` under `--source`. It then calls
+`Manifests` with `RequireComplete` on each leaf partition that ends in
+`event_type=metrics`, and under `--run-id` names that run. It sorts the
+loaded snapshots by `CreatedAt`, then by ID, which is Lode's order, and
+applies the current selection loop unchanged. When `IndexComplete` reports
+false, or any `Manifests` call yields `ErrIndexIncomplete`, it falls back to
+`ds.Snapshots()`.
+
+#### Oracle agreement
+
+The oracle, clock-step and unreadable-record checks of the current query now
+take the query as a parameter. `TestSelectiveMetrics_Oracle` runs the
+prototype through them, so its expected results come from the current
+query's tests, not from the prototype. Every row passes, with no mismatch.
+That covers modern-only and mixed histories, historical metrics records
+with no start or end record, a migrated index-complete dataset, ties, filters,
+invalid records, and the one-hour boundary. Neither query uses a snapshot ID
+as commit order or reads a head as a change detector. Both compare
+`CreatedAt` with an end's time, and the ID only breaks a tie of `CreatedAt`.
+
+`TestSelectiveMetrics_IncompleteIndexFallback` builds an unmigrated
+format 1.2.0 dataset, where `IndexComplete` reports false. It holds the
+prototype to the oracle's results there, including historical metrics
+records, and requires at least the current query's manifest `Get` calls,
+which shows the complete scan ran. `TestSelectiveMetricsCost` also requires
+both queries to return the same record for every query and shape it
+measures.
+
+Not tested: an older writer appending an unindexed head between
+`ListPartitions` and a `Manifests` call. The prototype falls back on
+`ErrIndexIncomplete` from any `Manifests` call, but no fixture yet makes
+that happen mid-query.
+
+#### Error semantics: a proposed change for the owner's decision
+
+The prototype implements the selective behavior. A manifest outside the
+metrics partitions is never loaded, so an unreadable one does not fail the
+query. Every manifest the selective path loads is validated by `Manifests`,
+and an unreadable one fails the query. A metrics query is therefore no
+longer an incidental integrity audit of the whole dataset.
+`TestSelectiveMetrics_UnrelatedManifest` holds both sides:
+
+| Dataset | Unreadable manifest | Current query | Prototype |
+|---|---|---|---|
+| index-complete | an older event snapshot of another run | fails | answers |
+| unmigrated (`IndexComplete` false) | the same | fails | fails (complete scan) |
+| either | an older metrics snapshot | fails | fails |
+| either | a metrics record's data object, or an end record | fails | fails |
+
+The last two rows come from `checkUnreadableRecordFails`, which the
+prototype passes unchanged. This is a semantic change. Production adopts it
+only on the owner's decision, with these tests.
+
+#### Concurrent publication
+
+Lode's guarantees, from its contracts at v0.19.0:
+
+- A format 1.3.0 Hive commit persists each touched partition's `reference`
+  before it advances `latest` with `CompareAndSwap` (Lode
+  CONTRACT_LAYOUT.md §Design Invariant). A snapshot committed before a
+  listing starts therefore has its references in that listing.
+- On an index-complete dataset, a partition-filtered `Manifests` is complete
+  for all committed history without unfiltered reconciliation. With
+  `RequireComplete` it yields `ErrIndexIncomplete` when `IndexComplete` is
+  false (Lode CONTRACT_READ_API.md §`Manifests`). An older writer's unindexed
+  append makes `IndexComplete` false (CONTRACT_LAYOUT.md §Design Invariant).
+- `(Partition, ID)` order is not commit order. Consumers that must observe
+  every commit reconcile against full snapshot enumeration (Lode
+  CONTRACT_READ_API.md §Cursors vs Commit Order).
+- A manifest that disappears between listing and load is skipped
+  (CONTRACT_READ_API.md §`Manifests`).
+
+Lode gives no atomic view across successive listings. `ListPartitions` is one
+store `List`, and each `Manifests` call makes its own. A partition that a
+concurrent commit creates after the `ListPartitions` listing is missed; a
+snapshot that commits into a listed partition before that partition's
+`Manifests` listing is seen. The guarantee is thus: every metrics snapshot
+whose commit completed before `ListPartitions` began is considered, given a
+store whose `List` reflects completed writes, as S3's does. A snapshot that
+commits during the query may or may not be. The query keeps a maximum, so
+its answer is at least as late as the latest metrics committed before it
+began. The current query gives the same guarantee from its single
+`Snapshots` listing, and end records are listed separately in both. No
+completeness claim holds for commits concurrent with the query, in either.
+
+#### Measured cost
+
+Synthetic, in memory, Lode v0.19.0, the same fixtures and meter for both,
+one query at a time with the queries' own internal concurrency (16 end
+reads, manifest prefetch 128). `writeCostDataset` gains I: of the R ended
+runs of source `m`, those that also commit one event snapshot, each in its
+own partition. "Other Gets" are dataset metadata reads, such as the head
+pointer and the completeness marker. `TestSelectiveMetricsCost` logs every
+row; `BenchmarkMetricsDiscoveryRequests` reports them with time per query.
+Pages are simulated at 1,000 keys.
+
+| Shape (R/L/U/I) | Query | Lists cur → sel | Keys listed cur → sel | `Exists` cur → sel | Manifest Gets cur → sel | Other Gets cur → sel |
+|---|---|---:|---:|---:|---:|---:|
+| 16/16/16/0 | unscoped | 2 → 18 | 65 → 196 | 1 → 1 | 33 → 17 | 3 → 19 |
+| 16/16/256/0 | unscoped | 2 → 18 | 305 → 916 | 1 → 1 | 273 → 17 | 3 → 19 |
+| 16/16/256/0 | `--source` modern | 2 → 2 | 304 → 32 | 1 → 1 | 273 → 1 | 3 → 3 |
+| 16/16/256/0 | `--run-id` historical | 2 → 3 | 305 → 886 | 1 → 1 | 274 → 3 | 4 → 5 |
+| 16/256/16/0 | unscoped | 2 → 258 | 305 → 1,396 | 1 → 1 | 273 → 257 | 3 → 259 |
+| 16/256/16/0 | `--source` historical | 2 → 258 | 272 → 1,024 | 1 → 257 | 529 → 513 | 259 → 515 |
+| 256/16/16/256 | unscoped | 2 → 18 | 801 → 1,924 | 1 → 1 | 289 → 17 | 3 → 19 |
+| 256/16/16/256 | `--source` modern | 2 → 2 | 800 → 1,024 | 1 → 257 | 289 → 1 | 3 → 3 |
+
+End-record and data `Get` calls are the same for both queries in every row:
+R end reads for unscoped and modern-source queries, and one data read per
+metrics record a query reads.
+
+What the counts show:
+
+- **Unrelated history.** The prototype's manifest `Get` calls do not grow
+  with U (`TestSelectiveMetricsCost` requires it): 17 at U = 16 and at
+  U = 256, against 33 and 273 today.
+- **Partition enumeration is dataset-wide.** An unscoped `ListPartitions`
+  lists the whole `datasets/<id>/` prefix: references, canonical manifests,
+  data objects and run records. Its keys grow with every snapshot and run,
+  about three keys per snapshot partition. At 1,000 keys a page, 256
+  unrelated snapshots cost one page more than today's segments listing. The
+  cost is not O(relevant metrics).
+- **Per metrics partition.** Each `Manifests` call adds one `List` and one
+  metadata `Get` for its completeness check. A dataset with many historical
+  metrics records, one partition each, costs more requests selectively than
+  today: at L = 256, 258 `List` calls against 2.
+- **Source-filtered `Exists` probes.** With a prefix, `ListPartitions`
+  confirms each listed partition's reference with an `Exists`: 257 for a
+  source with 256 event partitions and no metrics partition. That offsets
+  the saved manifest `Get` calls one for one in this fixture.
+
+Time per query is in the benchmark's `ns/op`. In memory it measures CPU and
+allocation, not request latency, so the counts above, not the times, are
+the evidence for S3.
+
+#### Proposal and acceptance budgets
+
+A bounded production change, for the owner's decision and not made here:
+
+1. Keep `endedRuns` and `readEndMetrics` unchanged.
+2. On `IndexComplete` true, discover metrics snapshots as the prototype
+   does; on false, or on `ErrIndexIncomplete` from any `Manifests` call,
+   keep `ds.Snapshots()`.
+3. Adopt the error semantics above, documented in CONTRACT_CLI.md
+   §`stats metrics`, with `TestSelectiveMetrics_UnrelatedManifest` as its
+   test.
+
+Acceptance budgets, with P the matching metrics partitions, M the metrics
+snapshots in them, D the metrics records whose data the query reads, K the
+keys under the listed prefix, and Q the partitions under a source prefix:
+
+- Manifest `Get` calls at most 1 + M + D on an index-complete dataset,
+  independent of unrelated snapshots.
+- `List` calls at most 2 + P; keys listed at most K plus the run-record
+  listing; `Exists` calls at most Q + 1 under `--source`, and 1 otherwise.
+- Every oracle row unchanged, the fallback test, and the unrelated-manifest
+  test, run against the production query.
+
+#### Recommendation
+
+Existing primitives meet the requirement only in part. The prototype removes
+manifest reads of unrelated snapshots, which is the term that grows with
+event history. It replaces them with a dataset-wide key listing, a `List`
+and a metadata `Get` per metrics partition, and, under `--source`, an
+`Exists` per partition of the source. It is a clear reduction where event
+snapshots outnumber metrics partitions, and a regression where historical
+metrics records dominate.
+
+The recommendation is not to change production on these synthetic figures
+alone. First, count the consumer dataset's terms, U against P and the
+partitions per source, with the meter's classes. Adopt the proposal above
+when unrelated snapshots dominate there. Otherwise keep the current complete
+path. Either way, the owner decides the error-semantics change separately.
+
 ## Dataset Compression Under `strict`
 
 `BenchmarkLodeClient_WriteEvents_Compression` in `quarry/lode` measures one
