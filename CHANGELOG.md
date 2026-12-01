@@ -9,6 +9,10 @@ and Quarry adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Added
+
+- **`quarry prune --progress`**: the prune reports each phase (`discovery`, `runs`, `end-records`, `sweep`), its run counts, and its outcome on stderr while it runs. The counts match the report, a dry run says "would prune", and no line holds a run key or an error message. Stdout and every prune decision stay the same. Library callers set `retention.Options.Progress`. `CONTRACT_CLI.md` § prune states the flag.
+
 ---
 
 ## [0.21.0] - 2026-11-29
