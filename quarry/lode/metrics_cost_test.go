@@ -352,28 +352,19 @@ func TestQueryLatestMetrics_Semantics(t *testing.T) {
 			queries: []query{{"", "", "r2@" + ts(at(2))}, {"r3", "", "none"}, {"r1", "", "r1@" + ts(at(1))}},
 		},
 		{
-			name: "historical only: the latest ts",
+			name: "historical only and mixed, one source each",
 			build: func(f *metricsFixture) {
-				f.legacy("a", "h1", at(2), "")
-				f.legacy("a", "h2", at(1), "")
+				f.legacy("hist", "h1", at(2), "")
+				f.legacy("hist", "h2", at(1), "")
+				f.ended("late-legacy", "r1", at(2), true)
+				f.legacy("late-legacy", "h3", at(3), "")
+				f.legacy("late-end", "h4", at(2), "")
+				f.ended("late-end", "r2", at(3), true)
 			},
-			queries: []query{{"", "", "h1@" + ts(at(2))}, {"h2", "", "h2@" + ts(at(1))}},
-		},
-		{
-			name: "mixed: a metrics record later than every end record",
-			build: func(f *metricsFixture) {
-				f.ended("a", "r1", at(2), true)
-				f.legacy("a", "h1", at(3), "")
+			queries: []query{
+				{"", "hist", "h1@" + ts(at(2))}, {"h2", "", "h2@" + ts(at(1))},
+				{"", "late-legacy", "h3@" + ts(at(3))}, {"", "late-end", "r2@" + ts(at(3))},
 			},
-			queries: []query{{"", "", "h1@" + ts(at(3))}},
-		},
-		{
-			name: "mixed: an end record later than every metrics record",
-			build: func(f *metricsFixture) {
-				f.legacy("a", "h1", at(2), "")
-				f.ended("a", "r1", at(3), true)
-			},
-			queries: []query{{"", "", "r1@" + ts(at(3))}},
 		},
 		{
 			name: "a run's end record displaces its own later metrics record",
@@ -406,28 +397,18 @@ func TestQueryLatestMetrics_Semantics(t *testing.T) {
 			},
 		},
 		{
-			name: "a tie between end records takes the greater run ID",
+			name: "ties: the greater run ID, then an end record, then the later snapshot",
 			build: func(f *metricsFixture) {
-				f.ended("a", "r2", at(2), true)
-				f.ended("a", "r1", at(2), true)
+				f.ended("ends", "r2", at(2), true)
+				f.ended("ends", "r1", at(2), true)
+				f.ended("both", "r3", at(2), true)
+				f.legacy("both", "r9", at(2), "")
+				f.legacy("records", "h9", at(2), "")
+				f.legacy("records", "h1", at(2), "")
 			},
-			queries: []query{{"", "", "r2@" + ts(at(2))}},
-		},
-		{
-			name: "a tie between an end record and a metrics record takes the end record",
-			build: func(f *metricsFixture) {
-				f.ended("a", "r1", at(2), true)
-				f.legacy("a", "r9", at(2), "")
+			queries: []query{
+				{"", "ends", "r2@" + ts(at(2))}, {"", "both", "r3@" + ts(at(2))}, {"", "records", "h1@" + ts(at(2))},
 			},
-			queries: []query{{"", "", "r1@" + ts(at(2))}},
-		},
-		{
-			name: "a tie between metrics records takes the later snapshot",
-			build: func(f *metricsFixture) {
-				f.legacy("a", "h9", at(2), "")
-				f.legacy("a", "h1", at(2), "")
-			},
-			queries: []query{{"", "", "h1@" + ts(at(2))}},
 		},
 		{
 			name: "an end record without a start record names no run",
