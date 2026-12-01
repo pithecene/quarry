@@ -617,15 +617,15 @@ current query:
 object, and an end record: each fails both queries.
 
 One case concerns data, not a manifest. Today's query matches the metrics
-predicate and the source predicate against any of a snapshot's objects, not
-the same one. A snapshot holding a metrics record of source a and another
-record of source b is therefore read by a query of source b, which then
-drops its records; the prototype finds no metrics partition of source b and
-skips it. `TestSelectiveMetrics_MixedSourceSnapshot` holds the answers equal,
-the current query's data reads at the snapshot's objects and the prototype's
-at none, and an unreadable data object of that snapshot failing the current
-query alone. This change did not establish whether any Quarry writer
-produces such a snapshot.
+predicate and each filter's predicate against any of a snapshot's objects,
+not the same one. A snapshot holding a metrics record of source a, run h1,
+and another record of source b, or of run h2, is therefore read by a query
+of source b, or of run h2, which then drops its records. The prototype
+requires both predicates on one metrics partition, finds none, and skips the
+snapshot. `TestSelectiveMetrics_MixedSnapshot` holds both cases: the answers
+equal, the saved read counted call by call, and an unreadable data object of
+that snapshot failing the current query alone. This change did not
+establish whether any Quarry writer produces such a snapshot.
 
 This is a semantic change. Production adopts it only on the owner's
 decision, with these tests.
@@ -676,19 +676,22 @@ and `Exists` reflect completed writes, as S3's do. Every snapshot that holds
 a metrics record matching the query's filters, and whose commit completed
 before `ListPartitions` began, is a candidate; otherwise the query falls back
 to the complete scan, whose candidates are those of today's query. The
-selection rules then apply to the candidates unchanged: an end record
-displaces its own run's metrics records, and the clock step skips a snapshot
-committed more than an hour before the latest end. The answer is not
-therefore the latest metrics committed. Three conditions lie outside the
-guarantee:
+selection rules then apply to the candidates unchanged: an end record that
+holds metrics displaces its own run's metrics records, and the clock step
+skips a snapshot committed more than an hour before the latest end. The
+answer is not therefore the latest metrics committed. Three conditions lie
+outside the guarantee:
 
 - A snapshot committed during the query may or may not be a candidate. The
   current query's single `Snapshots` listing has the same bound.
 - Retention expiry during the query has no guaranteed outcome. A manifest
-  that expires during its partition's listing is skipped. A snapshot that
-  expires after it is listed and before its data is read fails the query
-  with the read error, as it does today between `Snapshots` and `Read`. One
-  that expires after its data is read can still be the answer.
+  whose load observes its absence is skipped. A manifest loaded, possibly
+  ahead of the caller by prefetch, and expired afterward is still yielded
+  (Lode CONTRACT_READ_API.md §`Manifests`). Such a candidate fails the query
+  with the read error when its data is read, as a snapshot expired between
+  `Snapshots` and `Read` does today. When the clock step skips it, its data
+  is never read and it cannot fail. Once its data is read, it can still be
+  the answer.
 - `maintain.MigrateIndexFirst` completing during the query can index a
   legacy append that a listing missed, so that the check after the listings
   reports true. CONTRACT_LAYOUT.md requires older writers to be stopped
@@ -794,11 +797,13 @@ Terms, for one query:
 - C: canonical-only manifests that an unscoped `ListPartitions` loads (Lode
   CONTRACT_READ_API.md §`ListPartitions`); at least the activation snapshot
   on a migrated dataset, and zero with a prefix.
-- X: the data objects of snapshots that today's query reads and the
-  prototype skips, because their metrics and source predicates match
-  different partitions (see the error semantics above), with one manifest
-  reload each. It is zero where each snapshot's metrics records lie in its
-  own source.
+- Xₛ: snapshots that today's query reads and the prototype skips, because
+  the metrics predicate and a filter's predicate, of source or of run ID,
+  match different objects of the snapshot (see the error semantics above).
+  Each skipped read saves a manifest reload and a pointer read. It is zero
+  where every metrics partition's snapshot holds records of that partition's
+  source and run alone.
+- Xₒ: the data objects of those snapshots, one Get each.
 - K: keys under the `ListPartitions` prefix, and kᵢ the keys of the i-th
   metrics partition's listing. Every listing costs at least one page, an
   empty one included.
@@ -809,25 +814,31 @@ On an index-complete dataset, against the current query:
 |---|---|---|
 | `List` | 2 + P | + P |
 | pages | pages(run records) + max(1, ⌈K / 1,000⌉) + Σ max(1, ⌈kᵢ / 1,000⌉) | + ΔPages |
-| manifest Get | 1 + C + M + O + D | + C + O − (S − M) |
+| manifest Get | 1 + C + M + O + D | + C + O − (S − M) − Xₛ |
 | `Exists` | 1 + Q | + Q |
-| metadata Get | current + P + 1 | + P + 1 |
+| metadata Get | current + P + 1 − Xₛ | + P + 1 − Xₛ |
 | run-record Get | current | 0 |
-| data Get | current − X | − X |
+| data Get | current − Xₒ | − Xₒ |
 
 ΔPages is max(1, ⌈K / 1,000⌉) + Σ max(1, ⌈kᵢ / 1,000⌉) less the pages of
 today's segments listing. The change in requests is therefore
-ΔPages + P + 1 + Q + C + O − (S − M) − X, where X counts each skipped data
-object and manifest reload.
+ΔPages + P + 1 + Q + C + O − (S − M) − 2Xₛ − Xₒ.
+
+The table holds while the head pointer names a live head that the view has
+confirmed complete, and no commit moves it during the query. Lode then
+answers each `IndexComplete` and each `RequireComplete` listing from the
+pointer read alone. When the pointer is missing, or names a head the view
+has not confirmed, Lode loads or resolves the head again for each of those
+calls, at a cost these fixtures do not measure.
 
 `TestSelectiveMetricsCost` enforces every row of this table but the pages on
-fresh datasets, where C = O = X = 0, every snapshot lies in one partition so
-M = P, and every partition's newest reference is live. There each leaf
-listing holds two keys, so ΔPages = P plus the pages the dataset-wide listing
-adds over the segments listing; the log reports the pages.
-`TestSelectiveMetrics_MixedSourceSnapshot` measures an X term. The C, O,
-multi-partition and orphan-probe terms come from Lode's contracts; these
-fixtures do not measure them.
+fresh datasets, where C = O = Xₛ = Xₒ = 0, every snapshot lies in one
+partition so M = P, and every partition's newest reference is live. There
+each leaf listing holds two keys, so ΔPages = P plus the pages the
+dataset-wide listing adds over the segments listing; the log reports the
+pages. `TestSelectiveMetrics_MixedSnapshot` enforces the Xₛ and Xₒ rows on
+its two cases. The C, O, multi-partition and orphan-probe terms come from
+Lode's contracts; these fixtures do not measure them.
 
 On an unmigrated dataset the prototype makes the current query's calls plus
 those of one `IndexComplete`. On the measured layout, format 1.2.0 without
@@ -852,7 +863,7 @@ A bounded production change, for the owner's decision and not made here:
 Acceptance: the budgets above, held by `TestSelectiveMetricsCost` against
 the production query on the fixtures and layouts measured here. Every oracle
 row, the whole-record comparison, the snapshot order and tie, the
-unreadable-manifest and mixed-source cases, the concurrent append, the
+unreadable-manifest and mixed-snapshot cases, the concurrent append, the
 missing partition copy, and the fallback, run against the production query.
 
 #### Recommendation
@@ -862,13 +873,14 @@ the manifest reads of unrelated snapshots, which grow with event history. In
 their place it lists the whole dataset, lists each metrics partition, and
 reads a pointer for each. Under `--source` it also probes a reference per
 partition of the source. It pays when the saved requests exceed the added
-ones, that is when S − M + X > ΔPages + P + 1 + Q + C + O. In these fixtures
+ones, that is when S − M + 2Xₛ + Xₒ > ΔPages + P + 1 + Q + C + O, on the
+stable head pointer the table assumes. In these fixtures
 that holds with many unrelated event snapshots: 295 → 72 requests unscoped
 at U = 256. It fails where historical metrics records each have their own
 partition (295 → 792 at L = 256), and on a small dataset (55 → 72).
 
 The recommendation is not to change production on these synthetic figures.
-First count the consumer dataset's terms, S, P, M, O, Q, C, X and the
+First count the consumer dataset's terms, S, P, M, O, Q, C, Xₛ, Xₒ and the
 listing sizes, with the meter's classes. Adopt the proposal when the inequality holds
 there with a margin. Otherwise keep the current complete path. Either way,
 the owner decides the error-semantics change separately.
