@@ -714,8 +714,8 @@ counts, not the times, are the evidence for S3.
 | fresh, 256/16/16/256 | `--source` modern | 6.5 ms | 4.1 ms |
 | unmigrated, 16/16/256/0 | unscoped | 3.7 ms | 2.6 ms |
 
-The unmigrated row makes the same calls plus four; its times differ by noise
-of the shared machine, which single samples do not average out.
+In the unmigrated row the prototype makes four calls more and measured
+faster; single samples on a shared machine do not separate the two.
 
 What the counts show:
 
