@@ -379,8 +379,10 @@ func TestQueryLatestMetrics_Semantics(t *testing.T) {
 				f.ended("late-end", "r2", at(3), true)
 			},
 			queries: []query{
-				{"", "hist", "h1@" + ts(at(2))}, {"h2", "", "h2@" + ts(at(1))},
-				{"", "late-legacy", "h3@" + ts(at(3))}, {"", "late-end", "r2@" + ts(at(3))},
+				{"", "hist", "h1@" + ts(at(2))},
+				{"h2", "", "h2@" + ts(at(1))},
+				{"", "late-legacy", "h3@" + ts(at(3))},
+				{"", "late-end", "r2@" + ts(at(3))},
 			},
 		},
 		{
@@ -421,8 +423,13 @@ func TestQueryLatestMetrics_Semantics(t *testing.T) {
 				f.legacy("a", "h2", at(0.5), "")
 			},
 			queries: []query{
-				{"", "a", "r1@" + ts(at(1))}, {"", "a b", "r2@" + ts(at(2))}, {"", "b", "h1@" + ts(at(3))},
-				{"", "c", "none"}, {"h2", "", "h2@" + ts(at(0.5))}, {"r1", "b", "none"}, {"r", "", "none"},
+				{"", "a", "r1@" + ts(at(1))},
+				{"", "a b", "r2@" + ts(at(2))},
+				{"", "b", "h1@" + ts(at(3))},
+				{"", "c", "none"},
+				{"h2", "", "h2@" + ts(at(0.5))},
+				{"r1", "b", "none"},
+				{"r", "", "none"},
 			},
 		},
 		{
