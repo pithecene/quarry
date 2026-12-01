@@ -114,8 +114,8 @@ func TestPrune_ProgressReportsEveryPhaseWithoutChangingTheDryRun(t *testing.T) {
 		t.Fatalf("final event = %+v, want completed dry run over 4 candidates", end)
 	}
 	assertCountsMatch(t, end, observed)
-	if end.Pruned == 0 || end.Kept == 0 {
-		t.Fatalf("fixture should both prune and keep a run: %+v", end)
+	if end.Pruned == 0 || end.NotDue == 0 {
+		t.Fatalf("fixture should both prune a run and find one not due: %+v", end)
 	}
 }
 
