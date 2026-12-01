@@ -160,16 +160,23 @@ func printPruneProgress(p retention.Progress) {
 }
 
 func pruneProgressLine(p retention.Progress) string {
-	elapsed := p.Elapsed.Round(time.Millisecond)
+	return fmt.Sprintf("prune: %s %s: %s (%s)", p.Phase, pruneProgressLabel(p), pruneCounts(p), p.Elapsed.Round(time.Millisecond))
+}
+
+// pruneProgressLabel names the event: a phase start or finish, a run-count
+// update, or the prune's outcome.
+func pruneProgressLabel(p retention.Progress) string {
 	switch p.Kind {
 	case retention.ProgressPhaseStarted:
-		return fmt.Sprintf("prune: %s started (%s)", p.Phase, elapsed)
+		return "started"
+	case retention.ProgressRuns:
+		return "progress"
 	case retention.ProgressPhaseFinished:
-		return fmt.Sprintf("prune: %s finished: %s (%s)", p.Phase, pruneCounts(p), elapsed)
+		return "finished"
 	case retention.ProgressFinished:
-		return fmt.Sprintf("prune: %s in %s: %s (%s)", p.Status, p.Phase, pruneCounts(p), elapsed)
+		return string(p.Status)
 	}
-	return fmt.Sprintf("prune: %s (%s)", pruneCounts(p), elapsed)
+	return string(p.Kind)
 }
 
 // pruneCounts states the run counts; a dry run says "would prune", since it
@@ -183,6 +190,6 @@ func pruneCounts(p retention.Progress) string {
 	if p.DryRun {
 		verb = "would prune"
 	}
-	return fmt.Sprintf("examined %d of %s runs, %d not due, %s %d, kept %d, %d gone since listed, %d orphaned end records",
-		p.Examined, candidates, p.NotDue, verb, p.Pruned, p.Kept, p.Vanished, p.OrphanEndRecords)
+	return fmt.Sprintf("examined %d of %s runs, %d not due, %s %d, kept %d, %d missing when read, %d orphaned end records",
+		p.Examined, candidates, p.NotDue, verb, p.Pruned, p.Kept, p.Missing, p.OrphanEndRecords)
 }

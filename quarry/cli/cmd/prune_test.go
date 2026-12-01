@@ -3,7 +3,7 @@ package cmd
 import (
 	"encoding/json"
 	"errors"
-	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -115,42 +115,43 @@ func TestPrune_InvalidOptionsGiveThePlainReason(t *testing.T) {
 	}
 }
 
-// --progress writes to stderr only: stdout stays the same parseable report,
-// and no line names a run.
+// --progress writes to stderr only: stdout is byte for byte the same in each
+// output format, and no progress line names a run or the storage path.
 func TestPrune_ProgressGoesToStderr(t *testing.T) {
 	testutil.Serial(t, "runCLI swaps the process-wide os.Stdout and os.Stderr")
 	root := t.TempDir()
 	writeFSRun(t, root, "run-a")
 	writeFSRun(t, root, "run-b")
+	base := []string{"prune", "--storage-backend", "fs", "--storage-path", root, "--succeeded-days", "0", "--dry-run"}
 
-	var plain, observed retention.Report
-	var plainErr, observedErr error
-	quiet := captureStderr(t, func() {
-		plain, plainErr = runPrune(t, root, "--succeeded-days", "0", "--dry-run")
-	})
-	logged := captureStderr(t, func() {
-		observed, observedErr = runPrune(t, root, "--succeeded-days", "0", "--dry-run", "--progress")
-	})
-	if plainErr != nil || observedErr != nil {
-		t.Fatalf("prune errors: without progress %v, with progress %v", plainErr, observedErr)
-	}
-	if !reflect.DeepEqual(plain, observed) {
-		t.Fatalf("stdout report with --progress differs:\nwithout %+v\nwith    %+v", plain, observed)
-	}
-	if strings.Contains(quiet, "prune:") {
-		t.Fatalf("stderr without --progress holds progress: %q", quiet)
-	}
-	for _, want := range []string{
-		"prune: discovery started",
-		"prune: runs finished: examined 2 of 2 runs, 0 not due, would prune 1, kept 1",
-		"prune: completed in end-records:",
-	} {
-		if !strings.Contains(logged, want) {
-			t.Errorf("stderr lacks %q:\n%s", want, logged)
+	for _, format := range []string{"json", "yaml"} {
+		args := append(slices.Clone(base), "--format", format)
+		var plain, observed string
+		var plainErr, observedErr error
+		quiet := captureStderr(t, func() { plain, plainErr = runCLI(t, args...) })
+		logged := captureStderr(t, func() { observed, observedErr = runCLI(t, append(args, "--progress")...) })
+		if plainErr != nil || observedErr != nil {
+			t.Fatalf("%s: prune errors: without progress %v, with progress %v", format, plainErr, observedErr)
 		}
-	}
-	if strings.Contains(logged, "run-a") || strings.Contains(logged, "run-b") || strings.Contains(logged, root) {
-		t.Errorf("progress names a run or the storage path:\n%s", logged)
+		if plain == "" || plain != observed {
+			t.Fatalf("%s: stdout with --progress differs:\nwithout %q\nwith    %q", format, plain, observed)
+		}
+		if strings.Contains(quiet, "prune:") {
+			t.Fatalf("%s: stderr without --progress holds progress: %q", format, quiet)
+		}
+		for _, want := range []string{
+			"prune: discovery started: examined 0 of ? runs",
+			"prune: runs progress: examined 1 of 2 runs",
+			"prune: runs finished: examined 2 of 2 runs, 0 not due, would prune 1, kept 1, 0 missing when read, 0 orphaned end records",
+			"prune: end-records completed: examined 2 of 2 runs",
+		} {
+			if !strings.Contains(logged, want) {
+				t.Errorf("%s: stderr lacks %q:\n%s", format, want, logged)
+			}
+		}
+		if strings.Contains(logged, "run-a") || strings.Contains(logged, "run-b") || strings.Contains(logged, root) {
+			t.Errorf("%s: progress names a run or the storage path:\n%s", format, logged)
+		}
 	}
 }
 
@@ -165,7 +166,7 @@ func TestPruneProgressLine_SaysWouldPruneOnlyInADryRun(t *testing.T) {
 		t.Fatalf("dry-run line = %q", line)
 	}
 	p.Kind, p.Status, p.Err = retention.ProgressFinished, retention.StatusFailed, errors.New("secret endpoint https://key@host")
-	if line := pruneProgressLine(p); !strings.Contains(line, "prune: failed in runs") || strings.Contains(line, "secret") {
+	if line := pruneProgressLine(p); !strings.Contains(line, "prune: runs failed: ") || strings.Contains(line, "secret") {
 		t.Fatalf("failed line = %q", line)
 	}
 }

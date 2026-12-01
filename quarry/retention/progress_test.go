@@ -13,6 +13,7 @@ import (
 	"github.com/pithecene/lode/lode"
 
 	qlode "github.com/pithecene/quarry/lode"
+	"github.com/pithecene/quarry/reader"
 )
 
 // allStates selects every run on oldDay and none on recentDay.
@@ -50,7 +51,7 @@ func checkProgress(t *testing.T, l *progressLog) {
 			t.Fatalf("event %d: phase %s after %s", i, e.Phase, prev.Phase)
 		case e.Examined < prev.Examined, e.NotDue < prev.NotDue, e.Pruned < prev.Pruned, e.Kept < prev.Kept, e.Elapsed < prev.Elapsed:
 			t.Fatalf("event %d: a count fell: %+v after %+v", i, e, prev)
-		case e.Examined != e.Scanned+e.Vanished, e.Scanned != e.NotDue+e.Pruned+e.Kept:
+		case e.Examined != e.Scanned+e.Missing, e.Scanned != e.NotDue+e.Pruned+e.Kept:
 			t.Fatalf("event %d: counts do not add up: %+v", i, e)
 		case e.Candidates != UnknownCandidates && e.Examined > e.Candidates:
 			t.Fatalf("event %d: examined %d of %d candidates", i, e.Examined, e.Candidates)
@@ -245,11 +246,216 @@ func TestProgress_CoalescesTheRunCounts(t *testing.T) {
 	var none *progress
 	none.beginPhase(PhaseRuns, &r)
 	none.listed(1)
-	none.vanish()
+	none.miss()
 	none.examined(&r)
 	none.endPhase(&r)
 	none.finish(&r, nil)
 	if newProgress(nil, false) != nil {
 		t.Fatal("newProgress(nil) returned a reporter")
+	}
+}
+
+// runCounts is the run counts of one event: examined, not due, pruned, kept.
+type runCounts [4]int
+
+func countsOf(e Progress) runCounts { return runCounts{e.Examined, e.NotDue, e.Pruned, e.Kept} }
+
+// Each run-count update states the counts after that run, in key order, and
+// the end-records and sweep phases carry the run counts unchanged.
+func TestPrune_ProgressUpdatesFollowEachRun(t *testing.T) {
+	t.Parallel()
+	f, cfgs := seed(t)
+	// Without its start record, the failed run leaves one orphaned end record.
+	if err := f.store.Delete(t.Context(), qlode.RunRecordDir(cfgs["failed"])+qlode.StartRecordName); err != nil {
+		t.Fatal(err)
+	}
+	var log progressLog
+	report := f.prune(Options{Policy: allStates(), DryRun: true, SweepGrace: 24 * time.Hour, Progress: log.record})
+	checkProgress(t, &log)
+	var updates []runCounts
+	for _, e := range log.events {
+		if e.Kind == ProgressRuns {
+			updates = append(updates, countsOf(e))
+		}
+	}
+	// Key order: unterminated r2 (still writing, so not due), succeeded r3
+	// (due), recent r4 (not due).
+	want := []runCounts{{1, 1, 0, 0}, {2, 1, 1, 0}, {3, 2, 1, 0}}
+	if !slices.Equal(updates, want) {
+		t.Fatalf("run-count updates %v, want %v", updates, want)
+	}
+	for _, e := range log.events {
+		late := e.Phase == PhaseEndRecords && e.Kind == ProgressPhaseFinished || e.Phase == PhaseSweep
+		if late && (countsOf(e) != want[len(want)-1] || e.OrphanEndRecords != 1) {
+			t.Fatalf("%s %s event = %+v, want the final run counts and 1 orphaned end record", e.Phase, e.Kind, e)
+		}
+	}
+	assertCountsMatch(t, log.last(), report)
+}
+
+// A run named by RunID that was never stored counts as missing, as does a
+// listed run whose start record is gone when read.
+func TestPrune_ProgressCountsMissingRuns(t *testing.T) {
+	t.Parallel()
+	t.Run("requested run never stored", func(t *testing.T) {
+		f, _ := seed(t)
+		var log progressLog
+		f.prune(Options{Policy: allStates(), DryRun: true, Selector: reader.Selector{Source: "src", Category: "cat", Day: oldDay}, RunID: "nope", Progress: log.record})
+		if end := log.last(); end.Candidates != 1 || end.Missing != 1 || end.Scanned != 0 {
+			t.Fatalf("final event = %+v, want 1 candidate, missing", end)
+		}
+	})
+	t.Run("listed run gone when read", func(t *testing.T) {
+		f, cfgs := seed(t)
+		store := failingOp{RangeStore: f.store, op: "Get", prefix: qlode.RunRecordDir(cfgs["succeeded"]) + qlode.StartRecordName, err: lode.ErrNotFound}
+		var log progressLog
+		_, err := Prune(t.Context(), "quarry", func() (lode.RangeStore, error) { return store, nil },
+			Options{Policy: allStates(), DryRun: true, Now: now, Progress: log.record})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if end := log.last(); end.Candidates != 4 || end.Missing != 1 || end.Scanned != 3 {
+			t.Fatalf("final event = %+v, want 4 candidates, 1 missing, 3 scanned", end)
+		}
+	})
+}
+
+// failingOp fails one operation on keys under prefix, or on exactly prefix
+// when exact is set.
+type failingOp struct {
+	lode.RangeStore
+	op, prefix string
+	exact      bool
+	err        error
+}
+
+func (s failingOp) hit(op, key string) bool {
+	if op != s.op {
+		return false
+	}
+	if s.exact {
+		return key == s.prefix
+	}
+	return strings.HasPrefix(key, s.prefix)
+}
+
+func (s failingOp) Get(ctx context.Context, path string) (io.ReadCloser, error) {
+	if s.hit("Get", path) {
+		return nil, s.err
+	}
+	return s.RangeStore.Get(ctx, path)
+}
+
+func (s failingOp) List(ctx context.Context, prefix string) ([]string, error) {
+	if s.hit("List", prefix) {
+		return nil, s.err
+	}
+	return s.RangeStore.List(ctx, prefix)
+}
+
+func (s failingOp) Delete(ctx context.Context, path string) error {
+	if s.hit("Delete", path) {
+		return s.err
+	}
+	return s.RangeStore.Delete(ctx, path)
+}
+
+// Each error exit ends in its own phase, failed, with the partial counts and
+// no completion of that phase.
+func TestPrune_ProgressOfEachErrorExit(t *testing.T) {
+	t.Parallel()
+	broken := errors.New("injected store failure")
+	cases := []struct {
+		name   string
+		store  func(f *fixture, cfgs map[string]qlode.Config) failingOp
+		opts   Options
+		phase  Phase
+		counts runCounts
+	}{
+		{
+			name: "discovery listing",
+			store: func(f *fixture, _ map[string]qlode.Config) failingOp {
+				return failingOp{RangeStore: f.store, op: "List", prefix: qlode.RunRecordPrefix("quarry")}
+			},
+			opts:  Options{Policy: allStates(), DryRun: true},
+			phase: PhaseDiscovery,
+		},
+		{
+			name: "removal of a due run",
+			store: func(f *fixture, cfgs map[string]qlode.Config) failingOp {
+				return failingOp{RangeStore: f.store, op: "Delete", prefix: qlode.RunRecordDir(cfgs["succeeded"])}
+			},
+			opts:   Options{Policy: allStates()},
+			phase:  PhaseRuns,
+			counts: runCounts{3, 1, 1, 1},
+		},
+		{
+			name: "orphaned end record deletion",
+			store: func(f *fixture, cfgs map[string]qlode.Config) failingOp {
+				if err := f.store.Delete(f.t.Context(), qlode.RunRecordDir(cfgs["failed"])+qlode.StartRecordName); err != nil {
+					f.t.Fatal(err)
+				}
+				return failingOp{RangeStore: f.store, op: "Delete", prefix: qlode.RunRecordDir(cfgs["failed"]) + qlode.EndRecordName}
+			},
+			opts:   Options{Policy: Policy{Succeeded: dueAge}},
+			phase:  PhaseEndRecords,
+			counts: runCounts{3, 2, 1, 0},
+		},
+		{
+			name: "dataset sweep",
+			store: func(f *fixture, _ map[string]qlode.Config) failingOp {
+				return failingOp{RangeStore: f.store, op: "List", prefix: "datasets/quarry/", exact: true}
+			},
+			opts:   Options{Policy: Policy{Failed: dueAge}, DryRun: true, SweepGrace: 24 * time.Hour},
+			phase:  PhaseSweep,
+			counts: runCounts{4, 3, 1, 0},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f, cfgs := seed(t)
+			store := tc.store(f, cfgs)
+			store.err = broken
+			var log progressLog
+			opts := tc.opts
+			opts.Now, opts.Progress = now, log.record
+			report, err := Prune(t.Context(), "quarry", func() (lode.RangeStore, error) { return store, nil }, opts)
+			if !errors.Is(err, broken) {
+				t.Fatalf("Prune = %v, want the injected failure", err)
+			}
+			checkProgress(t, &log)
+			end := log.last()
+			if end.Status != StatusFailed || !errors.Is(end.Err, broken) || end.Phase != tc.phase || countsOf(end) != tc.counts {
+				t.Fatalf("final event = %+v, want failed in %s with counts %v", end, tc.phase, tc.counts)
+			}
+			if slices.Contains(log.phases(ProgressPhaseFinished), tc.phase) {
+				t.Fatalf("the failed %s phase reported completion", tc.phase)
+			}
+			assertCountsMatch(t, end, report)
+		})
+	}
+}
+
+// A count below the stride is held until a second has passed since the last
+// update, then reported.
+func TestProgress_ReportsAfterTheIntervalBelowTheStride(t *testing.T) {
+	t.Parallel()
+	clock := time.Unix(0, 0)
+	var log progressLog
+	p := newProgress(log.record, false)
+	p.now = func() time.Time { return clock }
+	p.start, p.reportedAt = clock, clock
+	p.listed(1000) // stride 10
+	r := Report{RunsScanned: 1, NotDue: 1}
+	p.examined(&r)
+	if len(log.events) != 0 {
+		t.Fatalf("an update below the stride was reported before the interval: %+v", log.events)
+	}
+	clock = clock.Add(progressInterval)
+	r.RunsScanned, r.NotDue = 2, 2
+	p.examined(&r)
+	if len(log.events) != 1 || log.last().Examined != 2 || log.last().Elapsed != progressInterval {
+		t.Fatalf("after the interval: %+v, want one update of 2 examined at 1s", log.events)
 	}
 }

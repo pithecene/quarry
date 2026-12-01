@@ -69,14 +69,16 @@ type Progress struct {
 	// DryRun is Options.DryRun: Pruned then counts runs that would be
 	// removed, and the prune has deleted nothing.
 	DryRun bool
-	// Candidates is the number of run keys listed, or UnknownCandidates
-	// before the listing returns.
+	// Candidates is the number of runs to examine: the run keys listed, or the
+	// one run that Options.RunID names. It is UnknownCandidates before the
+	// discovery returns.
 	Candidates int
-	// Examined counts the listed runs handled so far: Scanned plus Vanished.
+	// Examined counts the candidates handled so far: Scanned plus Missing.
 	Examined int
-	// Vanished counts listed runs whose records were gone when read, removed
-	// since the listing. They are not in the Report.
-	Vanished int
+	// Missing counts candidates whose start record was absent when read: a
+	// listed run removed since the listing, or the run that Options.RunID
+	// names when it was never stored. They are not in the Report.
+	Missing int
 	// Scanned, NotDue, Pruned, and Kept are the Report's RunsScanned, NotDue,
 	// RunsPruned, and RunsKept. A run whose removal failed is counted as kept,
 	// as in the Report.
@@ -113,7 +115,8 @@ type progress struct {
 	start      time.Time
 	phase      Phase
 	candidates int
-	vanished   int
+	missing    int
+	now        func() time.Time
 	stride     int
 	reported   int
 	reportedAt time.Time
@@ -124,7 +127,7 @@ func newProgress(fn func(Progress), dryRun bool) *progress {
 		return nil
 	}
 	now := time.Now()
-	return &progress{fn: fn, dryRun: dryRun, start: now, candidates: UnknownCandidates, stride: 1, reportedAt: now}
+	return &progress{fn: fn, dryRun: dryRun, start: now, candidates: UnknownCandidates, stride: 1, reportedAt: now, now: time.Now}
 }
 
 func (p *progress) beginPhase(phase Phase, r *Report) {
@@ -153,10 +156,10 @@ func (p *progress) listed(n int) {
 	p.stride = max(1, (n+progressRunSteps-1)/progressRunSteps)
 }
 
-// vanish counts a listed run whose records were gone when read.
-func (p *progress) vanish() {
+// miss counts a candidate whose start record was absent when read.
+func (p *progress) miss() {
 	if p != nil {
-		p.vanished++
+		p.missing++
 	}
 }
 
@@ -166,8 +169,8 @@ func (p *progress) examined(r *Report) {
 	if p == nil {
 		return
 	}
-	n := r.RunsScanned + p.vanished
-	if n == p.candidates || n-p.reported >= p.stride || time.Since(p.reportedAt) >= progressInterval {
+	n := r.RunsScanned + p.missing
+	if n == p.candidates || n-p.reported >= p.stride || p.now().Sub(p.reportedAt) >= progressInterval {
 		p.emit(ProgressRuns, r, nil)
 	}
 }
@@ -182,14 +185,14 @@ func (p *progress) finish(r *Report, err error) {
 func (p *progress) emit(kind ProgressKind, r *Report, err error) {
 	e := Progress{
 		Kind: kind, Phase: p.phase, DryRun: p.dryRun, Candidates: p.candidates,
-		Examined: r.RunsScanned + p.vanished, Vanished: p.vanished,
+		Examined: r.RunsScanned + p.missing, Missing: p.missing,
 		Scanned: r.RunsScanned, NotDue: r.NotDue, Pruned: r.RunsPruned, Kept: r.RunsKept,
-		OrphanEndRecords: r.OrphanEndRecords, Elapsed: time.Since(p.start),
+		OrphanEndRecords: r.OrphanEndRecords, Elapsed: p.now().Sub(p.start),
 	}
 	if kind == ProgressFinished {
 		e.Status, e.Err = finishedStatus(err), err
 	}
-	p.reported, p.reportedAt = e.Examined, time.Now()
+	p.reported, p.reportedAt = e.Examined, p.now()
 	p.fn(e)
 }
 
