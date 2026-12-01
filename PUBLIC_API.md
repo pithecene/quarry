@@ -37,24 +37,24 @@ in the project's `mise.toml`, and, with mise's shell activation
 (`mise activate`) configured, puts `quarry` on your `PATH` there:
 
 ```bash
-mise use github:pithecene/quarry@0.21.0
+mise use github:pithecene/quarry@0.22.0
 ```
 
 The resulting `mise.toml` entry:
 
 ```toml
 [tools]
-"github:pithecene/quarry" = "0.21.0"
+"github:pithecene/quarry" = "0.22.0"
 ```
 
 ### Via Docker
 
 ```bash
 # Full image: includes Chrome for Testing and fonts (amd64 only, recommended)
-docker pull ghcr.io/pithecene/quarry:0.21.0
+docker pull ghcr.io/pithecene/quarry:0.22.0
 
 # Slim image: no browser, multi-arch (bring your own Chromium through --browser-ws-endpoint)
-docker pull ghcr.io/pithecene/quarry:0.21.0-slim
+docker pull ghcr.io/pithecene/quarry:0.22.0-slim
 ```
 See the [container guide](docs/guides/container.md) for `docker run` and Docker Compose examples.
 
@@ -817,8 +817,8 @@ executor runs under Node ESM.
 
 Quarry ships container images via GHCR:
 
-- **Full** (amd64 only): `ghcr.io/pithecene/quarry:0.21.0`, which includes Chrome for Testing and fonts
-- **Slim** (amd64 + arm64): `ghcr.io/pithecene/quarry:0.21.0-slim`, which has no browser (bring your own through `--browser-ws-endpoint`)
+- **Full** (amd64 only): `ghcr.io/pithecene/quarry:0.22.0`, which includes Chrome for Testing and fonts
+- **Slim** (amd64 + arm64): `ghcr.io/pithecene/quarry:0.22.0-slim`, which has no browser (bring your own through `--browser-ws-endpoint`)
 
 For `docker run`, Docker Compose, and sidecar patterns, see the [container guide](docs/guides/container.md).
 
@@ -845,7 +845,7 @@ experimental.
 
 ---
 
-## Known Limitations (v0.21.0)
+## Known Limitations (v0.22.0)
 
 1. **Single executor type**: Only Node.js executor supported
 2. **No built-in retries**: Retry logic is caller's responsibility
@@ -858,6 +858,7 @@ experimental.
 9. **Fan-out target resolution**: `target` in `emit.enqueue()` is resolved as a file path relative to CWD (same as `--script`). Target resolution semantics may change in a future release. Config-based logical names are under consideration.
 10. **Stored-data reads**: `quarry list runs`, `quarry list events`, `quarry list artifacts`, `quarry read artifact`, `quarry inspect run`, and `quarry stats metrics` read storage and require `--storage-backend` and `--storage-path`. The SDK's `listRuns` and `readRun` call the `quarry` CLI, so the CLI must be installed (§ Reading Runs).
 11. **Runs written before v0.14.0**: These runs have no run records until `quarry index rebuild` backfills them. A backfilled run has no start time or recorded outcome, and its state follows its terminal event.
+12. **Cost on large datasets**: an unscoped `quarry stats metrics` reads every snapshot manifest, and prune time on a large dataset has no measured bound. The Known Limitations of the 0.22.0 section of [CHANGELOG.md](CHANGELOG.md) describe both.
 
 ---
 
@@ -990,7 +991,7 @@ real-time event streaming and post-run notification.
 
 ```bash
 quarry version
-# 0.21.0 (commit: ...)
+# 0.22.0 (commit: ...)
 ```
 
 SDK and runtime versions must match (lockstep versioning).
@@ -999,8 +1000,8 @@ SDK and runtime versions must match (lockstep versioning).
 
 | Component | Channel | Install |
 |-----------|---------|---------|
-| CLI binary | GitHub Releases | `mise use github:pithecene/quarry@0.21.0` |
-| Container (full, amd64) | GHCR | `docker pull ghcr.io/pithecene/quarry:0.21.0` |
-| Container (slim, multi-arch) | GHCR | `docker pull ghcr.io/pithecene/quarry:0.21.0-slim` |
+| CLI binary | GitHub Releases | `mise use github:pithecene/quarry@0.22.0` |
+| Container (full, amd64) | GHCR | `docker pull ghcr.io/pithecene/quarry:0.22.0` |
+| Container (slim, multi-arch) | GHCR | `docker pull ghcr.io/pithecene/quarry:0.22.0-slim` |
 | SDK | JSR | `npx jsr add @pithecene/quarry-sdk` |
 | SDK | GitHub Packages | `pnpm add @pithecene/quarry-sdk` |

@@ -13,8 +13,8 @@ Quarry’s core principle:
 
 Scripts and executors remain **policy-agnostic**.
 
-## Current Status (as of v0.21.0)
-- Latest release: v0.21.0 (see CHANGELOG.md).
+## Current Status (as of v0.22.0)
+- Latest release: v0.22.0 (see CHANGELOG.md).
 - Phases 0–5 complete. Phase 6 (dogfooding) in progress.
 - The implementation gaps identified in the earlier readiness assessment are
   resolved; v1.0 qualification and sign-off remain open (see
@@ -50,6 +50,10 @@ Scripts and executors remain **policy-agnostic**.
   reads and prunes each run through Lode's partition reference index when
   `IndexComplete` holds (with unfiltered fallback on `ErrIndexIncomplete`), and
   adds `--read-timeout` to `stats metrics`.
+- v0.22.0 moves to Lode v0.20.0, adds `quarry prune --progress`, and corrects
+  the format `1.3.0` upgrade notes of v0.21.0. The benchmark guide records the
+  request cost of `stats metrics` on synthetic data. The cost of an unscoped
+  `stats metrics` and of prune on a large dataset remains open.
 
 ---
 

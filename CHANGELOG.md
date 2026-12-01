@@ -9,6 +9,10 @@ and Quarry adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+---
+
+## [0.22.0] - 2026-12-01
+
 ### Added
 
 - **`quarry prune --progress`**: the prune reports each phase (`discovery`, `runs`, `end-records`, `sweep`), its run counts, and its outcome on stderr while it runs. The counts match the report, a dry run says "would prune", and no line holds a run key or an error message. Stdout and every prune decision stay the same. Library callers set `retention.Options.Progress`. `CONTRACT_CLI.md` § prune states the flag.
@@ -20,6 +24,16 @@ and Quarry adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 ### Fixed
 
 - **The v0.21.0 upgrade notes no longer claim that older releases reject format `1.3.0`**: no older release supports the format, and operators cannot rely on one to refuse it. Lode v0.18.7, which Quarry v0.20.4 uses, checks no list of allowed format versions and ignores unknown manifest fields. An older writer can append commits without partition references, and an older maintenance process expires or sweeps a dataset whose references it does not know. `CONTRACT_LODE.md` § Writer Settings states the exclusion, cutover, and restore rules.
+
+### Known Limitations
+
+- **An unscoped `stats metrics` reads every snapshot manifest**: without `--run-id`, the query loads the manifest of every snapshot in the dataset. Its cost grows with the dataset's history, while its answer depends only on the runs that ended last. A consumer reported that the unscoped query on its dataset timed out after 300 seconds. No test reproduces that report. `docs/guides/benchmarks.md` § `stats metrics` Request Cost counts the query's calls on synthetic data.
+- **Prune time on a large dataset has no measured bound**: a consumer stopped a prune dry run on its dataset after one hour without a result. That run shows neither how long such a prune takes nor whether this release shortens it, and no test measures prune time at that size. `quarry prune --progress` reports the phase that a running prune is in.
+
+### Upgrade Notes
+
+- **From v0.20.4 or earlier**: Quarry v0.21.0 and later write manifest format `1.3.0`, including on their first commit to an existing dataset. Before the earlier of that commit and `maintain.MigrateIndexFirst`, stop every older process that can mutate the dataset, Quarry writers and prunes included, and keep each one excluded from then on. Otherwise, leave the dataset untouched and cut over to a new dataset that the older processes cannot reach. `CONTRACT_LODE.md` § Writer Settings states the procedure.
+- **After a migration**: `inspect.VerifyDataset` reporting `Healthy()` and `IndexComplete` shows structural completeness. The dataset's `IndexComplete` returns true only once `index-complete.json` exists. Until then, a run read takes Lode's unfiltered snapshot listing, and a prune takes it once, then refreshes from manifest keys. A completed migration writes the marker. One that stopped after its activation commit and before the marker leaves this state, and running `maintain.MigrateIndexFirst` again writes the marker.
 
 ---
 
@@ -955,7 +969,8 @@ and Quarry adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 <!-- jscpd:ignore-start -->
 
-[Unreleased]: https://github.com/pithecene/quarry/compare/v0.21.0...HEAD
+[Unreleased]: https://github.com/pithecene/quarry/compare/v0.22.0...HEAD
+[0.22.0]: https://github.com/pithecene/quarry/compare/v0.21.0...v0.22.0
 [0.21.0]: https://github.com/pithecene/quarry/compare/v0.20.4...v0.21.0
 [0.20.4]: https://github.com/pithecene/quarry/compare/v0.20.3...v0.20.4
 [0.20.3]: https://github.com/pithecene/quarry/compare/v0.20.2...v0.20.3
