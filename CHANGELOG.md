@@ -13,6 +13,10 @@ and Quarry adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 - **`quarry prune --progress`**: the prune reports each phase (`discovery`, `runs`, `end-records`, `sweep`), its run counts, and its outcome on stderr while it runs. The counts match the report, a dry run says "would prune", and no line holds a run key or an error message. Stdout and every prune decision stay the same. Library callers set `retention.Options.Progress`. `CONTRACT_CLI.md` § prune states the flag.
 
+### Fixed
+
+- **The v0.21.0 upgrade notes no longer claim that older releases reject format `1.3.0`**: no older release supports the format, and operators cannot rely on one to refuse it. Lode v0.18.7, which Quarry v0.20.4 uses, checks no list of allowed format versions and ignores unknown manifest fields. An older writer can append commits without partition references, and an older maintenance process expires or sweeps a dataset whose references it does not know. `CONTRACT_LODE.md` § Writer Settings states the exclusion, cutover, and restore rules.
+
 ---
 
 ## [0.21.0] - 2026-11-29
@@ -20,7 +24,7 @@ and Quarry adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 ### Changed
 
 - **Run reads and prunes use Lode's partition reference index**: Quarry now requires Lode v0.19.0. On an index-complete dataset, `list events`, the SDK's `readRun`, the artifact commands, `inspect run`, and `quarry prune` read only the selected run's partition references and canonical manifests (`RequireComplete`). When Lode reports `ErrIndexIncomplete`, Quarry falls back to Lode's unfiltered snapshot listing so reads and prunes see every committed snapshot. `CONTRACT_LODE.md` § Run Contents states the rule.
-- **New dataset commits write manifest format `1.3.0`**: Quarry reads `1.0.0`, `1.1.0`, and `1.2.0` datasets in place, while new commits write Lode manifest format `1.3.0` (`"index-first-v1"`), which Quarry v0.20.4 and earlier reject. Before running Lode's `maintain.MigrateIndexFirst` on an existing dataset, stop and exclude all pre-v0.21.0 Quarry writers and prunes. Otherwise, cut over to a new dataset. After migration, run `inspect.VerifyDataset` to confirm `Healthy()` and `IndexComplete`.
+- **New dataset commits write manifest format `1.3.0`**: Quarry reads `1.0.0`, `1.1.0`, and `1.2.0` datasets in place, while new commits write Lode manifest format `1.3.0` (`"index-first-v1"`). Quarry v0.20.4 and earlier do not support it or reliably refuse it. Before the first `1.3.0` commit or `maintain.MigrateIndexFirst`, whichever comes first, stop and exclude every older process that can mutate the dataset, Quarry writers and prunes included. Otherwise, cut over to a new dataset. After migration, run `inspect.VerifyDataset` to confirm `Healthy()` and `IndexComplete`. `CONTRACT_LODE.md` § Writer Settings states the procedure.
 
 ### Fixed
 

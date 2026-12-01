@@ -507,6 +507,38 @@ codec, the dataset's compressor and checksum, and Lode's default path names.
   across that boundary must restore the dataset as it was before the first
   format 1.2.0 snapshot commit. A run record that `index rebuild` backfills is
   no snapshot commit.
+- Quarry v0.20.4 and earlier do not support format 1.3.0 or its index-first
+  publication protocol, and an operator cannot rely on an older release to
+  refuse a format 1.3.0 dataset. Older processes pose two different risks:
+  - An older Quarry writer can append a commit without partition references.
+    On a dataset that holds Lode's index marker (`index-complete.json`), such
+    a commit makes Lode's reads with `RequireComplete` fail with
+    `ErrIndexIncomplete`, makes `IndexComplete` report false, and makes
+    Lode's writers refuse further commits with `ErrSettingsMismatch` (Lode
+    `CONTRACT_LAYOUT.md`).
+  - An older maintenance process, such as an older `quarry prune` or an
+    expiry or sweep job built on an older Lode, expires or sweeps a dataset
+    whose partition references and index marker it does not know. No release
+    supports that combination.
+- Every older process that can mutate the dataset MUST be stopped and kept
+  from it before the earlier of two events: the first format 1.3.0 snapshot
+  commit, which an upgraded writer makes on its first write even before any
+  migration, and the start of Lode's `maintain.MigrateIndexFirst` in place.
+  Those processes are Quarry writers, `quarry prune`, and every expiry or
+  sweep job built on an older Lode. Where that cannot be guaranteed, the old
+  dataset stays untouched, and upgraded clients cut over to a new dataset
+  that the older processes cannot reach. A run record that names an older Quarry
+  version does not show that no older process is still running.
+- `maintain.MigrateIndexFirst(ctx, factory, id, maintain.WithDryRun())`
+  previews the migration and writes nothing. After the migration,
+  `inspect.VerifyDataset` checks the dataset, and its report must be
+  `Healthy()` with `IndexComplete` true. That check is structural: it reads
+  manifests, partition references, tombstones, and the index marker, and
+  verifies no data object checksum.
+- No downgrade across format 1.3.0 is supported. Returning to Quarry v0.20.4
+  or earlier requires restoring the dataset to a point before the earlier of
+  its first format 1.3.0 snapshot commit and the start of an in-place
+  migration, or using a separate dataset that has crossed neither point.
 
 ---
 
