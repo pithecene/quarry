@@ -32,8 +32,8 @@ and Quarry adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Upgrade Notes
 
-- **From v0.20.4 or earlier**: Quarry v0.21.0 and later write manifest format `1.3.0`, including on their first commit to an existing dataset. Before the earlier of that commit and `maintain.MigrateIndexFirst`, stop every older process that can mutate the dataset, Quarry writers and prunes included, and keep each one excluded from then on. Otherwise, leave the dataset untouched and cut over to a new dataset. `CONTRACT_LODE.md` § Writer Settings states the procedure.
-- **After a migration**: `inspect.VerifyDataset` reporting `Healthy()` and `IndexComplete` shows structural completeness. The dataset's `IndexComplete` returns true only once `index-complete.json` exists. Until then, Quarry reads and prunes each run through Lode's unfiltered snapshot listing. Running `maintain.MigrateIndexFirst` again writes the marker.
+- **From v0.20.4 or earlier**: Quarry v0.21.0 and later write manifest format `1.3.0`, including on their first commit to an existing dataset. Before the earlier of that commit and `maintain.MigrateIndexFirst`, stop every older process that can mutate the dataset, Quarry writers and prunes included, and keep each one excluded from then on. Otherwise, leave the dataset untouched and cut over to a new dataset that the older processes cannot reach. `CONTRACT_LODE.md` § Writer Settings states the procedure.
+- **After a migration**: `inspect.VerifyDataset` reporting `Healthy()` and `IndexComplete` shows structural completeness. The dataset's `IndexComplete` returns true only once `index-complete.json` exists. Until then, a run read takes Lode's unfiltered snapshot listing, and a prune takes it once, then refreshes from manifest keys. A completed migration writes the marker. One that stopped after its activation commit and before the marker leaves this state, and running `maintain.MigrateIndexFirst` again writes the marker.
 
 ---
 

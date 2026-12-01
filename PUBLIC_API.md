@@ -858,6 +858,7 @@ experimental.
 9. **Fan-out target resolution**: `target` in `emit.enqueue()` is resolved as a file path relative to CWD (same as `--script`). Target resolution semantics may change in a future release. Config-based logical names are under consideration.
 10. **Stored-data reads**: `quarry list runs`, `quarry list events`, `quarry list artifacts`, `quarry read artifact`, `quarry inspect run`, and `quarry stats metrics` read storage and require `--storage-backend` and `--storage-path`. The SDK's `listRuns` and `readRun` call the `quarry` CLI, so the CLI must be installed (§ Reading Runs).
 11. **Runs written before v0.14.0**: These runs have no run records until `quarry index rebuild` backfills them. A backfilled run has no start time or recorded outcome, and its state follows its terminal event.
+12. **Cost on large datasets**: an unscoped `quarry stats metrics` reads every snapshot manifest, and prune time on a large dataset has no measured bound. The Known Limitations of the 0.22.0 section of [CHANGELOG.md](CHANGELOG.md) describe both.
 
 ---
 
