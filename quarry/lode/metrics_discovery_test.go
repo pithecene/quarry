@@ -210,7 +210,8 @@ func TestSelectiveMetrics_UnrelatedManifest(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			unrelated := "/segments/" + string(all[2].ID) + "/" // c1's events
+			// Run records are not snapshots: h1, then c1's events, then d1's.
+			unrelated := "/segments/" + string(all[1].ID) + "/"
 			m := newMetricsMeter(f.store)
 			m.fail = func(k string) bool { return keyClass(k) == classManifest && strings.Contains(k, unrelated) }
 			for _, q := range []struct {
