@@ -489,10 +489,11 @@ requests for the K keys of the chosen prefix, one even when the prefix is
 empty. For example, 600 single-partition snapshots and 200 ended runs list at
 least 2,200 keys unscoped, at least three pages; sidecar files add more. With a prefix,
 `ListPartitions` also makes `Exists` calls that confirm a live reference for
-each listed partition, newest reference first. A source with 1,000 event
-partitions and no metrics partitions costs 1,000 `Exists` calls when the first
-reference in each is live, more when orphan references come first, and no
-`Manifests` call. Each
+each listed partition, probing references from the highest snapshot ID down.
+A source with 1,000 event partitions and no metrics partitions costs 1,000
+`Exists` calls when the highest-ID reference in each is live, one more for
+each orphan reference with a higher ID than the live one, and no `Manifests`
+call. Each
 `Manifests` call adds its own liveness and completeness checks, one listing
 of its partition, and one manifest `Get` per snapshot there. The proposal
 pays only where these terms stay below S manifest `Get` calls.
