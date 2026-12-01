@@ -121,12 +121,6 @@ func (m *metricsMeter) List(ctx context.Context, prefix string) ([]string, error
 	return keys, err
 }
 
-func (m *metricsMeter) ListPrefixes(ctx context.Context, prefix string) ([]string, error) {
-	keys, err := m.RangeStore.ListPrefixes(ctx, prefix)
-	m.count("List", prefix, int64(len(keys)), 0)
-	return keys, err
-}
-
 func (m *metricsMeter) Exists(ctx context.Context, path string) (bool, error) {
 	m.count("Exists", path, 0, 0)
 	return m.RangeStore.Exists(ctx, path)
