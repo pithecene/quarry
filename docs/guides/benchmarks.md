@@ -830,20 +830,12 @@ The table holds under two conditions. First, the head pointer names a live
 head that the view has confirmed complete, and no commit moves it during the
 query. Lode then answers each `IndexComplete` and each `RequireComplete`
 listing from the pointer read alone. Second, retention expires no snapshot
-during the query. Outside these conditions the cost differs, and these
-fixtures measure none of it:
-
-- A commit whose canonical manifest is published before a check costs that
-  check a second pointer Get and the new head's manifest Get; the view then
-  remembers the head it confirmed, so later checks read the pointer alone.
-  A check between the pointer's update and that publication resolves a
-  pending head (Lode CONTRACT_CORE.md §Head Pointer), and so does every check
-  without a pointer. That cost lies outside this budget.
-- A `Manifests` call whose loads observe no surviving manifest of its
-  partition yields nothing, and Lode then confirms that the dataset has
-  committed snapshots, with a pointer Get and an `Exists` (Lode
-  CONTRACT_READ_API.md §`Manifests`). A manifest loaded before it expires,
-  ahead of the caller by prefetch, is still yielded and adds no such check.
+during the query. Outside these conditions the budget does not apply. A
+moved, pending or missing head pointer, or a manifest that expires during
+the query, may change the requests, by amounts that depend on how Lode
+resolves the head (Lode CONTRACT_CORE.md §Head Pointer) and on what each
+listing observes (Lode CONTRACT_READ_API.md §`Manifests`). These fixtures
+measure none of those interleavings.
 
 `TestSelectiveMetricsCost` enforces every row of this table but the pages on
 fresh datasets, where C = O = Xₛ = Xₒ = 0, every snapshot lies in one
