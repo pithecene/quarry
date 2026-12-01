@@ -181,8 +181,8 @@ the same command on a dataset of this size is a regression.
 The tests in [`quarry/retention/budget_test.go`](../../quarry/retention/budget_test.go)
 measure the store calls of a prune dry run, phase by phase, on runs that the
 real write path writes into an in-memory store, with Lode v0.19.0. Each run
-writes one event, one sidecar file, and, when due, one artifact Volume. Each
-dataset takes three forms:
+writes one event, so one snapshot, one sidecar file, and one artifact Volume.
+Each dataset takes three forms:
 
 - **modern**: index-complete, as the current writer leaves it.
 - **migrated**: rewritten as a format 1.2.0 writer left it, with a
@@ -194,17 +194,18 @@ dataset takes three forms:
 A test-only meter wraps the store and attributes each call to the prune
 function on its stack. Lode loads prefetched manifests on goroutines of its
 own; such a call takes the phase of the last call that the prune itself made,
-and the tables report those calls as inherited. The figures are calls at the
-store interface. The memory store makes no transport attempts, so this
-measures neither retries nor actual `ListObjectsV2` requests; a page is
-simulated as 1,000 listed keys. Neither S3 nor the consumer's dataset was
-measured.
+and the tables report those calls as inherited. The figures are logical calls
+at the store interface. Transport attempts do not apply to the memory store,
+which makes none, so this measures neither retries nor actual
+`ListObjectsV2` requests; a page is simulated as 1,000 listed keys. Neither
+S3 nor the consumer's dataset was measured, and `task test:s3` was not run.
 
 The tests hold the dry runs to zero `Put`, `Delete`, and `CompareAndSwap`
 calls and to unchanged stored bytes, and every form to the same decision for
 each run.
 
-Store calls of a dry run on the modern and the migrated forms:
+Store calls of a dry run on the modern and the migrated forms of this
+fixture, in which each due run has one snapshot and one Volume:
 
 | Phase | Each prune | Each examined run | Each due run |
 |---|---|---|---|
@@ -213,45 +214,69 @@ Store calls of a dry run on the modern and the migrated forms:
 | Reading run records | | 2 `Get` (start and end record) | |
 | Expiry preview | | | 1 `List` of the run's partition, 4 `Get`, 1 `Exists` |
 | Inventory | | | 1 `List` of the run's partition, 2 `Get`, 1 `Exists` |
-| Artifact Volume preview | | | 2 `List` and 3 `Get` per Volume |
+| Listing the run's Volumes | | | 1 `List` |
+| Previewing each Volume's removal | | | 1 `List` and 3 `Get` per Volume |
 | Commit index entries | | | 1 `List` |
 | Sidecar files | | | 1 `List`, 1 `Get` |
 
-A due run with one Volume therefore costs 18 calls beyond its 2 record reads.
-The figures come from `TestPruneRequestBudget_EligibleRuns`, which prunes 2,
-4, and 8 due runs of 16 and checks that every phase grows by the same calls
-for each due run. Every call is made in turn. The peak of concurrent calls
-was 1 in every dry run, so a whole-policy dry run of R runs, E of them due,
-takes about 3 + 2R + 18E sequential calls and a listing of 2R run-record
-keys.
+`TestPruneRequestBudget_EligibleRuns` holds every phase to exactly these
+calls for 2, 4, and 8 due runs of 16 stored runs, which differ only in age.
+For this fixture a whole-policy dry run of R runs, E of them due, therefore
+takes 3 + 2R + 18E calls and a listing of 2R run-record keys. A due run with
+no Volume still lists its Volume directory, and each further Volume adds 4
+calls. Every call in these dry runs was made in turn, with a peak of 1
+concurrent call. A run with several snapshots can load their manifests
+concurrently through Lode's prefetch, which this fixture does not exercise.
+
+A due unterminated run reads its Volume heads twice: once to date its last
+write, and again after it previews the Volumes' removal (CONTRACT_LODE.md
+§Selection). With one Volume each read is 1 `List` and 1 `Get`
+(`TestPruneRequestBudget_UnterminatedRunReadsVolumeHeads`).
 
 `TestPruneRequestBudget_FixedRunAcrossDatasetSizes` dry-runs one located run
-beside 4 and then 16 unrelated runs. On the modern and the migrated forms,
-every phase makes the same calls and lists the same keys at both sizes, and
-no phase lists the dataset: the run's lookups stay within its run-record
-directory, its partition, and its artifact directory. The unmigrated control
-lists `datasets/quarry/` in its inventory phase and loads every manifest: 43
-keys and 9 `Get` beside 4 runs, 127 keys and 21 `Get` beside 16.
+beside 4 and then 16 unrelated runs under other selectors. On the modern and
+the migrated forms, every phase makes the same calls and lists the same keys
+at both sizes. Every listing stays within three places: the run records
+under the run's selector, the run's partition, and the run's artifact
+directory. The snapshot inventory is local to the run. Run-key discovery is
+not: `pruner.keys` lists every run record under the selector, which names
+the source, category, and day but not the run, so runs that share them add
+keys even when one run is requested.
+
+The unmigrated control lists the dataset in its inventory. `Inventory.first`
+lists `datasets/quarry/` once and loads every manifest; then, for each later
+due run, `Inventory.refresh` (`quarry/lode/inventory.go`) lists
+`datasets/quarry/segments/` again and loads only the snapshots it does not
+hold. The test requires exactly that: one listing of the dataset and E − 1
+listings of the canonical manifest keys.
 
 The sweep, when a prune requests it, lists `datasets/quarry/`,
-`datasets/quarry/expired/`, and `artifacts/quarry/` once per prune
-(`TestPruneRequestBudget_Sweep`). A dry run canceled partway returns the
-context's error and keeps the counts it reached
+`datasets/quarry/expired/`, and `artifacts/quarry/`, each once per prune
+(`TestPruneRequestBudget_Sweep`). A dry run canceled after 40 calls returned
+the context's error, made no mutating call, and reported the 3 runs examined,
+the 3 due, and the 2 completed by then
 (`TestPruneRequestBudget_CanceledRunKeepsCounts`).
 
-On an index-complete dataset the dominant cost is therefore the serial
-per-run work: two record reads for every run examined, whether due or not,
-and 18 calls for each due run, none of them overlapping. Which term dominates
-depends on the dataset's ratio of examined to due runs, which these fixtures
-do not measure for the consumer's dataset.
+On an index-complete dataset the dominant cost in these fixtures is the
+serial per-run work: two record reads for every run examined, whether due or
+not, and 18 calls for each due run. Which term dominates a real dataset
+depends on its runs, snapshots, and Volumes, which these fixtures do not
+measure for the consumer's dataset.
 
 One candidate for a later change: read the run records of examined runs, a
-bounded number at a time, ahead of the serial loop. The reads do not mutate
-anything. Each run's decision, the key order of the report, and every
-destructive step would stay serial and unchanged: the expiry preview, the
-inventory re-read after it, the Volume dry runs, and the head and
-late-commit checks. A change of that kind needs its own authorization and
-the same tests before and after.
+bounded number at a time, ahead of the serial loop. A record read ahead can
+be stale by the time the loop reaches its run, because writes may continue
+during a prune (CONTRACT_LODE.md §Concurrency): a run can finish in between,
+and a policy that selects unterminated runs would then see a different state
+than the current loop sees. A record read ahead may therefore only rule a
+run out of the prune, and every run that the read ahead finds due is read
+again with `FindRun` before any decision, as the loop reads it now. Whether
+a stale record that rules a run out matches the current loop's behavior is a
+question for the change's review. The decisions, the key order of the
+report, and every destructive step stay serial and unchanged: the expiry
+preview, the inventory re-read after it, the Volume dry runs, and the head
+and late-commit checks. A change of that kind needs its own authorization
+and the same tests before and after.
 
 `BenchmarkPruneDryRun` dry-runs a whole-policy prune of 200 runs, 20 of them
 due, on each form, and reports each phase's calls and listed keys. The counts

@@ -21,6 +21,7 @@ import (
 	"github.com/pithecene/lode/lode/maintain"
 
 	"github.com/pithecene/quarry/iox"
+	qlode "github.com/pithecene/quarry/lode"
 	"github.com/pithecene/quarry/reader"
 	"github.com/pithecene/quarry/types"
 )
@@ -31,16 +32,18 @@ import (
 const simulatedPageSize = 1000
 
 // phaseFrames names the prune phase that issued a store call by the first of
-// these functions on its stack, innermost first. A call whose stack holds none
-// of them ran on a goroutine that a phase started, such as Lode's prefetching
-// manifest loads, and inherits the phase of the last attributed call; the
-// prune runs its phases one after another, so that is the phase that started
-// it.
+// these functions, in this order, found anywhere on its stack. A function
+// precedes each function that calls it, and headsUnchanged precedes the
+// volumeHeads it calls, so a nested call takes its own phase. A call whose
+// stack holds none of them ran on a goroutine that a phase started, such as
+// Lode's prefetching manifest loads, and inherits the phase of the last
+// attributed call; the prune runs its phases one after another, so that is
+// the phase that started it.
 var phaseFrames = []struct{ frame, phase string }{
 	{"quarry/retention.(*pruner).sweepVolumes", "sweep-artifacts"},
 	{"quarry/retention.(*pruner).previewVolumes", "volume-preview"},
+	{"quarry/retention.(*pruner).headsUnchanged", "volume-heads-again"},
 	{"quarry/retention.(*pruner).volumeHeads", "volume-heads"},
-	{"quarry/retention.(*pruner).headsUnchanged", "volume-heads"},
 	{"quarry/retention.(*pruner).indexEntries", "artifact-entries"},
 	{"quarry/retention.(*pruner).sidecarPaths", "sidecars"},
 	{"quarry/lode.(*Inventory).RunSnapshots", "inventory"},
@@ -54,7 +57,7 @@ var phaseFrames = []struct{ frame, phase string }{
 // phaseOrder is the order the phases run in, for reports.
 var phaseOrder = []string{
 	"open", "run-keys", "run-records", "expiry-preview", "inventory", "volume-heads",
-	"volume-preview", "artifact-entries", "sidecars", "sweep-dataset", "sweep-artifacts",
+	"volume-preview", "volume-heads-again", "artifact-entries", "sidecars", "sweep-dataset", "sweep-artifacts",
 }
 
 // phaseOf names the phase of the calling store method from its stack, and
@@ -62,21 +65,25 @@ var phaseOrder = []string{
 func phaseOf() (string, bool) {
 	var pcs [64]uintptr
 	frames := runtime.CallersFrames(pcs[:runtime.Callers(3, pcs[:])])
+	var stack []string
 	for {
 		f, more := frames.Next()
-		for _, pf := range phaseFrames {
-			if strings.Contains(f.Function, pf.frame) {
-				return pf.phase, true
-			}
-		}
+		stack = append(stack, f.Function)
 		if !more {
-			return "", false
+			break
 		}
 	}
+	for _, pf := range phaseFrames {
+		if slices.ContainsFunc(stack, func(fn string) bool { return strings.Contains(fn, pf.frame) }) {
+			return pf.phase, true
+		}
+	}
+	return "", false
 }
 
-// phaseStats is one phase's store calls. Calls are logical store calls; the
-// memory store issues no transport attempts, so attempts equal calls here.
+// phaseStats is one phase's store calls. Calls are logical calls at the store
+// interface. Transport attempts do not apply to the memory store, which makes
+// none, and a simulated List page is not an attempt either.
 type phaseStats struct {
 	Calls      map[string]int64 // by operation
 	NotFound   map[string]int64 // calls that found nothing, by operation
@@ -200,10 +207,16 @@ func (m *budgetMeter) Get(ctx context.Context, path string) (io.ReadCloser, erro
 func (m *budgetMeter) Exists(ctx context.Context, path string) (bool, error) {
 	var ok bool
 	var err error
-	m.call("Exists", path, func() error {
+	s := m.call("Exists", path, func() error {
 		ok, err = m.inner.Exists(ctx, path)
 		return err
 	})
+	// The memory store reports an absent key as false without an error.
+	if err == nil && !ok {
+		m.mu.Lock()
+		s.NotFound["Exists"]++
+		m.mu.Unlock()
+	}
 	return ok, err
 }
 
@@ -354,6 +367,7 @@ func (b pruneBudget) datasetWideLists() map[string][]string {
 
 var datasetWidePrefixes = []string{
 	"datasets/quarry/", "datasets/quarry/segments/", "datasets/quarry/partitions/", "datasets/quarry/expired/",
+	"artifacts/quarry/",
 }
 
 func datasetWide(prefix string) bool { return slices.Contains(datasetWidePrefixes, prefix) }
@@ -525,8 +539,12 @@ var dueAge = days(40)
 // targetSelector names the one run that the fixed-run fixtures prune.
 var targetSelector = reader.Selector{Source: "target", Category: "cat", Day: oldDay}
 
+// targetConfig is the run that targetSelector and RunID "t1" name.
+var targetConfig = qlode.Config{Dataset: "quarry", Source: "target", Category: "cat", Day: oldDay, RunID: "t1"}
+
 // writeFixedRunFixture writes one due run with a sidecar file and an artifact,
-// then unrelated runs that are not due, then a run that holds the head.
+// then unrelated runs that are not due, under other selectors, then a run
+// that holds the head.
 func writeFixedRunFixture(f *fixture, unrelated int) {
 	f.write(runSpec{source: "target", runID: "t1", day: oldDay, outcome: types.OutcomeSuccess, artifacts: 1})
 	for i := range unrelated {
@@ -535,15 +553,16 @@ func writeFixedRunFixture(f *fixture, unrelated int) {
 	f.write(runSpec{source: "head", runID: "h1", day: recentDay, outcome: types.OutcomeSuccess})
 }
 
-// writeEligibleFixture writes total runs, of which the first eligible are due,
-// each with a sidecar file and an artifact; the last holds the head.
+// writeEligibleFixture writes total runs, each with a sidecar file and one
+// artifact, so the stored workload is the same for any eligible count. The
+// first eligible runs are old enough to be due; the last holds the head.
 func writeEligibleFixture(f *fixture, total, eligible int) {
 	for i := range total {
-		day, artifacts := recentDay, 0
+		day := recentDay
 		if i < eligible {
-			day, artifacts = oldDay, 1
+			day = oldDay
 		}
-		f.write(runSpec{source: "src", runID: fmt.Sprintf("r%03d", i), day: day, outcome: types.OutcomeSuccess, artifacts: artifacts})
+		f.write(runSpec{source: "src", runID: fmt.Sprintf("r%03d", i), day: day, outcome: types.OutcomeSuccess, artifacts: 1})
 	}
 }
 
@@ -593,13 +612,39 @@ func samePhaseCalls(a, b pruneBudget) []string {
 	return diff
 }
 
+// outsideRun returns each List of the run's phases whose prefix lies outside
+// the directories one located run may list: its selector's run records, its
+// partition, and its artifact directory. The sweep is dataset-wide by design
+// and is checked apart.
+func outsideRun(b pruneBudget, sel reader.Selector, cfg qlode.Config) []string {
+	allowed := []string{
+		qlode.RunRecordPrefix("quarry", sel.Source, sel.Category, sel.Day),
+		"datasets/quarry/partitions/" + qlode.PartitionPrefix(cfg),
+		qlode.RunArtifactDir(cfg),
+	}
+	var out []string
+	for name, s := range b.Phases {
+		if strings.HasPrefix(name, "sweep-") {
+			continue
+		}
+		for prefix := range s.Prefixes {
+			if !slices.ContainsFunc(allowed, func(a string) bool { return strings.HasPrefix(prefix, a) }) {
+				out = append(out, name+": "+prefix)
+			}
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
 var budgetKinds = []fixtureKind{kindModern, kindMigrated, kindUnmigrated}
 
 // TestPruneRequestBudget_FixedRunAcrossDatasetSizes dry-runs the prune of one
-// located run while the dataset holds more unrelated snapshots. On an
-// index-complete dataset, modern or migrated, no phase's calls or listed keys
-// grow with them, and no phase lists the dataset. The unmigrated control
-// takes the unfiltered inventory, which grows with every snapshot.
+// located run while the dataset holds more unrelated runs under other
+// selectors. On an index-complete dataset, modern or migrated, no phase's
+// calls or listed keys grow with them, and every listing stays within the
+// run's selector, partition, and artifact directory. The unmigrated control
+// takes the unfiltered inventory, which lists the dataset.
 func TestPruneRequestBudget_FixedRunAcrossDatasetSizes(t *testing.T) {
 	t.Parallel()
 	sizes := []int{4, 16}
@@ -629,94 +674,166 @@ func TestPruneRequestBudget_FixedRunAcrossDatasetSizes(t *testing.T) {
 }
 
 // checkFixedRunGrowth holds an index-complete form to the same calls at both
-// sizes without a dataset-wide listing, and the unmigrated control to an
+// sizes, with every listing inside the run, and the unmigrated control to an
 // inventory that lists the dataset.
 func checkFixedRunGrowth(t *testing.T, kind fixtureKind, small, large pruneBudget) {
 	t.Helper()
-	wide := large.datasetWideLists()
 	if kind == kindUnmigrated {
+		wide := large.datasetWideLists()
 		if large.Phases["inventory"].ListedKeys <= small.Phases["inventory"].ListedKeys || len(wide["inventory"]) == 0 {
 			t.Errorf("unmigrated inventory did not list the dataset: %v", wide)
 		}
 		return
 	}
 	if diff := samePhaseCalls(small, large); len(diff) > 0 {
-		t.Errorf("%s calls grew with unrelated snapshots: %v", kind, diff)
+		t.Errorf("%s calls grew with unrelated runs: %v", kind, diff)
 	}
-	if len(wide) > 0 {
-		t.Errorf("%s dataset-wide listings: %v", kind, wide)
+	if outside := outsideRun(large, targetSelector, targetConfig); len(outside) > 0 {
+		t.Errorf("%s listings outside the run: %v", kind, outside)
+	}
+}
+
+// indexCompleteBudget is the calls of a whole-policy dry run on an
+// index-complete form of writeEligibleFixture: total runs examined, due of
+// them due, each with one Volume. The prune opens the dataset and lists the
+// run keys once, reads each run's start and end records, and for each due run
+// previews the expiry, reads the inventory of its partition, lists its Volume
+// directory and probes its one Volume, lists its commit index entries, and
+// reads its sidecar files.
+func indexCompleteBudget(total, due int64) map[string]map[string]int64 {
+	return map[string]map[string]int64{
+		"open":             {"Get": 2},
+		"run-keys":         {"List": 1},
+		"run-records":      {"Get": 2 * total},
+		"expiry-preview":   {"List": due, "Get": 4 * due, "Exists": due},
+		"inventory":        {"List": due, "Get": 2 * due, "Exists": due},
+		"volume-preview":   {"List": 2 * due, "Get": 3 * due},
+		"artifact-entries": {"List": due},
+		"sidecars":         {"List": due, "Get": due},
 	}
 }
 
 // TestPruneRequestBudget_EligibleRuns dry-runs a whole-policy prune of a
-// dataset of fixed size with more of its runs due. Every phase's calls grow
-// by the same amount for each due run.
+// dataset whose stored runs are the same and whose due runs vary in number.
+// On both index-complete forms every phase makes exactly the calls of
+// indexCompleteBudget. On the unmigrated control, the inventory lists the
+// dataset once and the canonical manifest keys once for each later due run.
 func TestPruneRequestBudget_EligibleRuns(t *testing.T) {
 	t.Parallel()
 	const total = 16
-	eligible := []int{2, 4, 8}
-	for _, kind := range []fixtureKind{kindModern, kindMigrated} {
-		t.Run(string(kind), func(t *testing.T) {
-			budgets := make([]pruneBudget, len(eligible))
-			for i, k := range eligible {
-				f := newFixture(t)
-				writeEligibleFixture(f, total, k)
-				f.toKind(kind)
-				report, budget := f.dryRun(Options{Policy: Policy{Succeeded: dueAge}})
-				t.Logf("%s eligible=%d: scanned=%d pruned=%d %s", kind, k, report.RunsScanned, report.RunsPruned, budget)
-				if report.RunsScanned != total || report.RunsPruned != k || report.RunsKept != 0 {
-					t.Errorf("eligible=%d: scanned %d pruned %d kept %d", k, report.RunsScanned, report.RunsPruned, report.RunsKept)
-				}
-				budgets[i] = budget
+	for _, kind := range budgetKinds {
+		for _, due := range []int{2, 4, 8} {
+			f := newFixture(t)
+			writeEligibleFixture(f, total, due)
+			f.toKind(kind)
+			report, budget := f.dryRun(Options{Policy: Policy{Succeeded: dueAge}})
+			t.Logf("%s due=%d: examined=%d due=%d completed=%d %s", kind, due, report.RunsScanned, report.RunsScanned-report.NotDue, report.RunsPruned, budget)
+			if report.RunsScanned != total || report.RunsPruned != due || report.RunsKept != 0 {
+				t.Errorf("%s due=%d: examined %d pruned %d kept %d", kind, due, report.RunsScanned, report.RunsPruned, report.RunsKept)
 			}
-			for _, name := range phaseOrder {
-				ops := map[string]bool{}
-				for _, b := range budgets {
-					for op := range b.Phases[name].Calls {
-						ops[op] = true
-					}
-				}
-				for op := range ops {
-					c := []int64{budgets[0].Phases[name].Calls[op], budgets[1].Phases[name].Calls[op], budgets[2].Phases[name].Calls[op]}
-					// Eligible counts 2, 4, 8: the second step adds twice the runs of the first.
-					if c[2]-c[1] != 2*(c[1]-c[0]) {
-						t.Errorf("%s %s calls %v are not linear in due runs", name, op, c)
-					}
-				}
+			if kind == kindUnmigrated {
+				checkUnmigratedInventory(t, budget, due)
+				continue
 			}
-		})
+			checkExactBudget(t, fmt.Sprintf("%s due=%d", kind, due), budget, indexCompleteBudget(total, int64(due)))
+		}
+	}
+}
+
+// checkExactBudget requires the phases to make exactly the calls of want.
+func checkExactBudget(t *testing.T, name string, b pruneBudget, want map[string]map[string]int64) {
+	t.Helper()
+	for _, phase := range phaseOrder {
+		if got := b.Phases[phase].Calls; !maps.Equal(nonZeroCalls(got), want[phase]) {
+			t.Errorf("%s %s calls = %v, want %v", name, phase, got, want[phase])
+		}
+	}
+}
+
+func nonZeroCalls(m map[string]int64) map[string]int64 {
+	if len(m) == 0 {
+		return nil
+	}
+	return m
+}
+
+// checkUnmigratedInventory requires the control's inventory to list the
+// dataset once, from Inventory.first, and the canonical manifest keys once
+// for each later due run, from Inventory.refresh.
+func checkUnmigratedInventory(t *testing.T, b pruneBudget, due int) {
+	t.Helper()
+	got := b.Phases["inventory"].Prefixes
+	if got["datasets/quarry/"] != 1 || got["datasets/quarry/segments/"] != int64(due-1) {
+		t.Errorf("unmigrated due=%d inventory lists %v, want datasets/quarry/ once and datasets/quarry/segments/ %d times", due, got, due-1)
+	}
+}
+
+// TestPruneRequestBudget_UnterminatedRunReadsVolumeHeads dry-runs the prune
+// of a due unterminated run with a committed Volume. Its age runs from its
+// last write, so the prune reads its Volume heads, and it reads them again
+// after it previews the Volume's removal (CONTRACT_LODE.md §Selection).
+func TestPruneRequestBudget_UnterminatedRunReadsVolumeHeads(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.write(runSpec{source: "target", runID: "t1", day: oldDay, artifacts: 1})
+	f.write(runSpec{source: "head", runID: "h1", day: recentDay, outcome: types.OutcomeSuccess})
+	// Snapshot IDs carry the real time of each write, 30 days before now.
+	report, budget := f.dryRun(Options{Selector: targetSelector, RunID: "t1", Policy: Policy{Unterminated: days(25)}})
+	t.Logf("unterminated: %+v %s", decisions(report), budget)
+	if got := decisions(report); len(got) != 1 || !got[0].Pruned || got[0].Volumes != 1 {
+		t.Fatalf("decisions %+v, want t1 pruned with its Volume", got)
+	}
+	first, again := budget.Phases["volume-heads"].Calls, budget.Phases["volume-heads-again"].Calls
+	if len(first) == 0 || !maps.Equal(first, again) {
+		t.Errorf("Volume head reads: first %v, again %v; want the same reads twice", first, again)
+	}
+	if outside := outsideRun(budget, targetSelector, targetConfig); len(outside) > 0 {
+		t.Errorf("listings outside the run: %v", outside)
 	}
 }
 
 // TestPruneRequestBudget_Sweep measures the sweep of a dry run apart from the
-// runs, on each form of a small dataset.
+// runs: it lists the dataset, its tombstones, and the artifact namespace, each
+// once per prune.
 func TestPruneRequestBudget_Sweep(t *testing.T) {
 	t.Parallel()
+	want := map[string]map[string]int64{
+		"sweep-dataset":   {"datasets/quarry/": 1, "datasets/quarry/expired/": 1},
+		"sweep-artifacts": {"artifacts/quarry/": 1},
+	}
 	for _, kind := range budgetKinds {
-		t.Run(string(kind), func(t *testing.T) {
-			f := newFixture(t)
-			writeFixedRunFixture(f, 4)
-			f.toKind(kind)
-			_, budget := f.dryRun(Options{Selector: targetSelector, RunID: "t1", Policy: Policy{Succeeded: dueAge}, SweepGrace: time.Hour})
-			t.Logf("%s sweep: %s", kind, budget)
-			if _, ok := budget.Phases["sweep-dataset"]; !ok {
-				t.Error("no sweep calls measured")
+		f := newFixture(t)
+		writeFixedRunFixture(f, 4)
+		f.toKind(kind)
+		_, budget := f.dryRun(Options{Selector: targetSelector, RunID: "t1", Policy: Policy{Succeeded: dueAge}, SweepGrace: time.Hour})
+		t.Logf("%s sweep: %s", kind, budget)
+		for phase, prefixes := range want {
+			if got := budget.Phases[phase].Prefixes; !maps.Equal(got, prefixes) {
+				t.Errorf("%s %s lists %v, want %v", kind, phase, got, prefixes)
 			}
-		})
+		}
 	}
 }
 
 // TestPruneRequestBudget_CanceledRunKeepsCounts cancels a dry run partway and
-// reads the counts it reached.
+// reads the counts it reached: the store calls by phase and the runs
+// examined, due, and completed.
 func TestPruneRequestBudget_CanceledRunKeepsCounts(t *testing.T) {
 	t.Parallel()
+	const total, after = 8, 40
 	f := newFixture(t)
-	writeEligibleFixture(f, 8, 4)
-	const after = 20
-	_, budget, err := measurePrune(t.Context(), f.store, Options{Policy: Policy{Succeeded: dueAge}, DryRun: true, Now: now}, after)
-	t.Logf("canceled after %d calls: err=%v %s", after, err, budget)
+	writeEligibleFixture(f, total, 4)
+	report, budget, err := measurePrune(t.Context(), f.store, Options{Policy: Policy{Succeeded: dueAge}, DryRun: true, Now: now}, after)
+	t.Logf("canceled after %d calls: err=%v examined=%d due=%d completed=%d %s",
+		after, err, report.RunsScanned, report.RunsScanned-report.NotDue, report.RunsPruned, budget)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("Prune = %v, want context.Canceled", err)
+	}
+	if report.RunsScanned == 0 || report.RunsScanned >= total {
+		t.Errorf("examined %d of %d runs, want a partial prune", report.RunsScanned, total)
+	}
+	if n := budget.mutations(); n != 0 {
+		t.Errorf("canceled dry run issued %d mutating calls", n)
 	}
 	var calls int64
 	for _, s := range budget.Phases {
@@ -730,7 +847,7 @@ func TestPruneRequestBudget_CanceledRunKeepsCounts(t *testing.T) {
 }
 
 // BenchmarkPruneDryRun dry-runs a whole-policy prune of a dataset of 200 runs,
-// 20 of them due, in each form, and reports each phase's calls per run.
+// 20 of them due, in each form, and reports each phase's calls and listed keys.
 func BenchmarkPruneDryRun(b *testing.B) {
 	for _, kind := range budgetKinds {
 		b.Run(string(kind), func(b *testing.B) {
