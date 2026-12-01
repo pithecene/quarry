@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"reflect"
 	"slices"
 	"strings"
@@ -478,8 +479,23 @@ func TestProgress_StrideRoundsUpForAnUnevenCount(t *testing.T) {
 		r.NotDue++
 		p.examined(&r)
 	}
-	if n := len(log.events); n != 100 || log.last().Examined != 199 {
-		t.Fatalf("199 runs reported %d updates ending at %d, want 100 ending at 199", n, log.last().Examined)
+	if n := len(log.events); n != 100 {
+		t.Fatalf("199 runs reported %d updates, want 100", n)
+	}
+	if end := log.last().Examined; end != 199 {
+		t.Fatalf("the last update is at %d, want 199", end)
+	}
+
+	// A count too large to reach keeps a large stride rather than overflowing
+	// to a stride of 1: one run below it reports nothing.
+	var huge progressLog
+	q := newProgress(huge.record, true)
+	q.now = func() time.Time { return clock }
+	q.start, q.reportedAt = clock, clock
+	q.listed(math.MaxInt)
+	q.examined(&Report{RunsScanned: 1, NotDue: 1})
+	if len(huge.events) != 0 {
+		t.Fatalf("one of math.MaxInt candidates reported %d updates, want none", len(huge.events))
 	}
 }
 
