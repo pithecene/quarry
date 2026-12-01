@@ -269,16 +269,24 @@ measure for the consumer's dataset.
 One candidate for a later change: read the run records of examined runs, a
 bounded number at a time, ahead of the serial loop. A record read ahead can
 be stale by the time the loop reaches its run, because writes may continue
-during a prune (CONTRACT_LODE.md §Concurrency). A run whose end record was
-missing can finish in between, and with a succeeded-only policy of age zero
-the current loop would then select a run that the read ahead saw as
-unterminated. Lode's `Put` is create-only, so a run's start and end records
-do not change once written (`quarry/lode/run_records.go`). A run whose end
-record the read ahead found therefore keeps the age it measured, at the
-prune's fixed `Now`, and only such a run may be ruled out on its read ahead.
-Every other run, including each one whose end record was missing and each one
-that the read ahead finds due, is read again with `FindRun` before its
-decision, as the loop reads it now. The decisions, the key order of the
+during a prune (CONTRACT_LODE.md §Concurrency). For example, a run can
+succeed with an `ended_at` at or before the prune's fixed `Now` and persist
+its end record only between the read ahead and the loop; with a
+succeeded-only policy of age zero, the current loop selects that run, while
+the read ahead saw it as unterminated. Lode's `Put` is create-only, so a
+run's start and end records do not change once written
+(`quarry/lode/run_records.go`). A run whose end record the read ahead found
+therefore keeps the age it measured at the fixed `Now`, and only such a run
+may be ruled out on its read ahead. Every other run, including each one whose
+end record was missing and each one that the read ahead finds due, is read
+again with `FindRun` before its decision, as the loop reads it now.
+Create-only writes prevent a change but not a deletion: another prune with a
+shorter age can remove a run's records before the loop reaches it
+(CONTRACT_LODE.md §Order of Operations). Today's loop skips such a run
+without counting it as examined, so a ruled-out run must still be confirmed
+present, by an `Exists` of its start record, one call in place of two, before
+the report counts it, unless the change states that no other prune runs
+concurrently. The decisions, the key order of the
 report, and every destructive step stay serial and unchanged: the expiry
 preview, the inventory re-read after it, the Volume dry runs, and the head
 and late-commit checks. A change of that kind needs its own authorization

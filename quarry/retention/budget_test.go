@@ -87,7 +87,7 @@ func phaseOf() (string, bool) {
 type phaseStats struct {
 	Calls      map[string]int64 // by operation
 	NotFound   map[string]int64 // calls that found nothing, by operation
-	Prefixes   map[string]int64 // List prefixes, with their calls
+	Prefixes   map[string]int64 // listings as "<operation> <prefix>", with their calls
 	ListedKeys int64
 	ListPages  int64 // simulated: ⌈keys / 1,000⌉, at least 1 per List
 	ReadBytes  int64
@@ -168,7 +168,7 @@ func (m *budgetMeter) call(op, key string, fn func() error) *phaseStats {
 		s.NotFound[op]++
 	}
 	if op == "List" || op == "ListPrefixes" {
-		s.Prefixes[key]++
+		s.Prefixes[op+" "+key]++
 	}
 	return s
 }
@@ -356,9 +356,9 @@ func (b pruneBudget) mutations() int64 {
 func (b pruneBudget) datasetWideLists() map[string][]string {
 	out := map[string][]string{}
 	for name, s := range b.Phases {
-		for prefix := range s.Prefixes {
-			if datasetWide(prefix) {
-				out[name] = append(out[name], prefix)
+		for listing := range s.Prefixes {
+			if datasetWide(listedPrefix(listing)) {
+				out[name] = append(out[name], listing)
 			}
 		}
 		slices.Sort(out[name])
@@ -373,6 +373,12 @@ var datasetWidePrefixes = []string{
 
 func datasetWide(prefix string) bool { return slices.Contains(datasetWidePrefixes, prefix) }
 
+// listedPrefix is the prefix of a listing recorded as "<operation> <prefix>".
+func listedPrefix(listing string) string {
+	_, prefix, _ := strings.Cut(listing, " ")
+	return prefix
+}
+
 func (b pruneBudget) String() string {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "wall=%s peakInFlight=%d mutations=%d", b.Wall.Round(time.Microsecond), b.PeakInFlight, b.mutations())
@@ -384,7 +390,7 @@ func (b pruneBudget) String() string {
 		fmt.Fprintf(&sb, "\n  %-16s calls=%v notFound=%v keys=%d pages(simulated)=%d read=%dB put=%dB inherited=%d time=%s",
 			name, s.Calls, s.NotFound, s.ListedKeys, s.ListPages, s.ReadBytes, s.PutBytes, s.Inherited, s.CallTime.Round(time.Microsecond))
 		for _, p := range slices.Sorted(maps.Keys(s.Prefixes)) {
-			fmt.Fprintf(&sb, "\n    List %s ×%d", p, s.Prefixes[p])
+			fmt.Fprintf(&sb, "\n    %s ×%d", p, s.Prefixes[p])
 		}
 	}
 	return sb.String()
@@ -625,9 +631,10 @@ func outsideRun(b pruneBudget, sel reader.Selector, cfg qlode.Config) []string {
 	}
 	var out []string
 	for name, s := range b.Phases {
-		for prefix := range s.Prefixes {
+		for listing := range s.Prefixes {
+			prefix := listedPrefix(listing)
 			if !slices.ContainsFunc(allowed, func(a string) bool { return strings.HasPrefix(prefix, a) }) {
-				out = append(out, name+": "+prefix)
+				out = append(out, name+": "+listing)
 			}
 		}
 	}
@@ -646,7 +653,16 @@ var budgetKinds = []fixtureKind{kindModern, kindMigrated, kindUnmigrated}
 func TestPruneRequestBudget_FixedRunAcrossDatasetSizes(t *testing.T) {
 	t.Parallel()
 	sizes := []int{4, 16}
-	var want []runDecision // the modern form's decisions, which every form must repeat
+	opts := Options{Selector: targetSelector, RunID: "t1", Policy: Policy{Succeeded: dueAge}}
+	// The modern form's decisions, which every form must repeat, are read
+	// before any subtest, so a filtered subtest compares against them too.
+	baseline := newFixture(t)
+	writeFixedRunFixture(baseline, sizes[0])
+	modern, _ := baseline.dryRun(opts)
+	want := decisions(modern)
+	if len(want) != 1 || !want[0].Pruned || want[0].Kept != "" {
+		t.Fatalf("modern decisions %+v, want t1 pruned", want)
+	}
 	for _, kind := range budgetKinds {
 		t.Run(string(kind), func(t *testing.T) {
 			budgets := make([]pruneBudget, len(sizes))
@@ -654,16 +670,9 @@ func TestPruneRequestBudget_FixedRunAcrossDatasetSizes(t *testing.T) {
 				f := newFixture(t)
 				writeFixedRunFixture(f, n)
 				f.toKind(kind)
-				report, budget := f.dryRun(Options{Selector: targetSelector, RunID: "t1", Policy: Policy{Succeeded: dueAge}})
+				report, budget := f.dryRun(opts)
 				t.Logf("%s unrelated=%d: %s", kind, n, budget)
-				got := decisions(report)
-				if want == nil {
-					want = got
-					if len(got) != 1 || !got[0].Pruned || got[0].Kept != "" {
-						t.Fatalf("modern decisions %+v, want t1 pruned", got)
-					}
-				}
-				if !slices.Equal(got, want) {
+				if got := decisions(report); !slices.Equal(got, want) {
 					t.Errorf("%s unrelated=%d: decisions %+v, want %+v", kind, n, got, want)
 				}
 				budgets[i] = budget
@@ -767,7 +776,7 @@ func nonZeroCalls(m map[string]int64) map[string]int64 {
 func checkUnmigratedInventory(t *testing.T, b pruneBudget, due int) {
 	t.Helper()
 	got := b.Phases["inventory"].Prefixes
-	if got["datasets/quarry/"] != 1 || got["datasets/quarry/segments/"] != int64(due-1) {
+	if got["List datasets/quarry/"] != 1 || got["List datasets/quarry/segments/"] != int64(due-1) {
 		t.Errorf("unmigrated due=%d inventory lists %v, want datasets/quarry/ once and datasets/quarry/segments/ %d times", due, got, due-1)
 	}
 }
@@ -804,8 +813,8 @@ func TestPruneRequestBudget_UnterminatedRunReadsVolumeHeads(t *testing.T) {
 func TestPruneRequestBudget_Sweep(t *testing.T) {
 	t.Parallel()
 	want := map[string]map[string]int64{
-		"sweep-dataset":   {"datasets/quarry/": 1, "datasets/quarry/expired/": 1},
-		"sweep-artifacts": {"artifacts/quarry/": 1},
+		"sweep-dataset":   {"List datasets/quarry/": 1, "List datasets/quarry/expired/": 1},
+		"sweep-artifacts": {"List artifacts/quarry/": 1},
 	}
 	for _, kind := range budgetKinds {
 		t.Run(string(kind), func(t *testing.T) {
