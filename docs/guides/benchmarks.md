@@ -663,7 +663,17 @@ What the counts show:
 
 Time per query is in the benchmark's `ns/op`. In memory it measures CPU and
 allocation, not request latency, so the counts above, not the times, are
-the evidence for S3.
+the evidence for S3. One run at `-benchtime=1x` on a shared workstation,
+single samples:
+
+| Shape (R/L/U/I) | Query | Current | Prototype |
+|---|---|---:|---:|
+| 16/16/256/0 | unscoped | 6.2 ms | 1.9 ms |
+| 16/16/256/0 | `--source` modern | 6.2 ms | 0.3 ms |
+| 16/256/16/0 | unscoped | 6.2 ms | 14.5 ms |
+| 16/256/16/0 | `--source` historical | 19.2 ms | 38.5 ms |
+| 256/16/16/256 | unscoped | 7.3 ms | 26.7 ms |
+| 256/16/16/256 | `--source` modern | 7.6 ms | 4.1 ms |
 
 #### Proposal and acceptance budgets
 
