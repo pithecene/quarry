@@ -746,10 +746,11 @@ var costQueries = []struct{ name, runID, source string }{
 	{"unscoped", "", ""},
 }
 
+// measureQuery returns the calls of one query, which may find no metrics.
 func measureQuery(tb testing.TB, query metricsQuery, f *metricsFixture, runID, source string) metricsCost {
 	tb.Helper()
 	m := newMetricsMeter(f.store)
-	if _, err := query(tb.Context(), lode.Use[lode.RangeStore](m), "quarry", runID, source); err != nil {
+	if _, err := query(tb.Context(), lode.Use[lode.RangeStore](m), "quarry", runID, source); err != nil && !errors.Is(err, ErrNoMetricsFound) {
 		tb.Fatal(err)
 	}
 	return m.take()
