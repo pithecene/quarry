@@ -776,7 +776,8 @@ func nonZeroCalls(m map[string]int64) map[string]int64 {
 func checkUnmigratedInventory(t *testing.T, b pruneBudget, due int) {
 	t.Helper()
 	got := b.Phases["inventory"].Prefixes
-	if got["List datasets/quarry/"] != 1 || got["List datasets/quarry/segments/"] != int64(due-1) {
+	if got["List datasets/quarry/"] != 1 || got["List datasets/quarry/segments/"] != int64(due-1) ||
+		got["ListPrefixes datasets/quarry/"] != 0 || got["ListPrefixes datasets/quarry/segments/"] != 0 {
 		t.Errorf("unmigrated due=%d inventory lists %v, want datasets/quarry/ once and datasets/quarry/segments/ %d times", due, got, due-1)
 	}
 }
