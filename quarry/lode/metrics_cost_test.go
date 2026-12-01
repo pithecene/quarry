@@ -405,15 +405,15 @@ func ts(t time.Time) string { return t.UTC().Format(time.RFC3339Nano) }
 // contract names no winner of a tie; the ties row holds current behavior.
 func TestQueryLatestMetrics_Semantics(t *testing.T) {
 	t.Parallel()
-	checkMetricsOracle(t, checkLatest(QueryLatestMetrics))
+	checkMetricsSemantics(t, checkLatest(QueryLatestMetrics))
 }
 
-// oracleCheck holds a query of the dataset in store to the result want that
-// the oracle states, in the form latestOf names it.
-type oracleCheck func(t *testing.T, store lode.RangeStore, runID, source, want string)
+// resultCheck holds a query of the dataset in store to the result want that
+// a semantics case states, in the form latestOf names it.
+type resultCheck func(t *testing.T, store lode.RangeStore, runID, source, want string)
 
-// checkLatest is the oracleCheck that compares query's result with want.
-func checkLatest(query metricsQuery) oracleCheck {
+// checkLatest is the resultCheck that compares query's result with want.
+func checkLatest(query metricsQuery) resultCheck {
 	return func(t *testing.T, store lode.RangeStore, runID, source, want string) {
 		t.Helper()
 		if got := latestOf(t, query, store, runID, source); got != want {
@@ -422,9 +422,9 @@ func checkLatest(query metricsQuery) oracleCheck {
 	}
 }
 
-// checkMetricsOracle holds check to the results that
+// checkMetricsSemantics holds check to the results that
 // TestQueryLatestMetrics_Semantics states.
-func checkMetricsOracle(t *testing.T, check oracleCheck) {
+func checkMetricsSemantics(t *testing.T, check resultCheck) {
 	t.Helper()
 	type query struct{ runID, source, want string }
 	for _, tc := range []struct {
@@ -627,7 +627,7 @@ func TestQueryLatestMetrics_ClockStep(t *testing.T) {
 
 // checkMetricsClockStep holds check to the boundary that
 // TestQueryLatestMetrics_ClockStep states.
-func checkMetricsClockStep(t *testing.T, check oracleCheck) {
+func checkMetricsClockStep(t *testing.T, check resultCheck) {
 	t.Helper()
 	for _, tc := range []struct {
 		name  string

@@ -279,7 +279,7 @@ func manifestsOf(id lode.SnapshotID) func(key string) bool {
 	}
 }
 
-// checkSelective is the oracleCheck that holds the prototype to want and to
+// checkSelective is the resultCheck that holds the prototype to want and to
 // the current query's result on the same dataset: the same record, field by
 // field, or the same error.
 func checkSelective(t *testing.T, store lode.RangeStore, runID, source, want string) {
@@ -294,12 +294,12 @@ func checkSelective(t *testing.T, store lode.RangeStore, runID, source, want str
 	}
 }
 
-// TestSelectiveMetrics_Oracle holds the prototype to the results that the
+// TestSelectiveMetrics_Semantics holds the prototype to the results that the
 // current query's tests state, not to its own output, and to the current
 // query's whole record or error on each fixture.
-func TestSelectiveMetrics_Oracle(t *testing.T) {
+func TestSelectiveMetrics_Semantics(t *testing.T) {
 	t.Parallel()
-	t.Run("semantics", func(t *testing.T) { checkMetricsOracle(t, checkSelective) })
+	t.Run("semantics", func(t *testing.T) { checkMetricsSemantics(t, checkSelective) })
 	t.Run("clock step", func(t *testing.T) { checkMetricsClockStep(t, checkSelective) })
 	t.Run("unreadable records fail", func(t *testing.T) { checkUnreadableRecordFails(t, selectiveLatestMetrics) })
 }
@@ -619,7 +619,7 @@ func TestSelectiveMetrics_MissingPartitionCopy(t *testing.T) {
 }
 
 // TestSelectiveMetrics_IncompleteIndexFallback holds the prototype to the
-// oracle's results and to the current query's records on an unmigrated
+// semantics cases' results and to the current query's records on an unmigrated
 // dataset, where IndexComplete reports false and it keeps the complete scan.
 func TestSelectiveMetrics_IncompleteIndexFallback(t *testing.T) {
 	t.Parallel()

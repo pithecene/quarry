@@ -538,14 +538,15 @@ then by ID, which is Lode's order, and applies the current selection rules.
 It falls back to `ds.Snapshots()` in three cases: either `IndexComplete`
 call reports false, or a `Manifests` call yields `ErrIndexIncomplete`.
 
-#### Oracle agreement
+#### Agreement with the current query
 
-The oracle, clock-step and unreadable-record checks of the current query take
-the check as a parameter. Each oracle error now names its cause: a malformed
+The semantics, clock-step and unreadable-record checks of the current query
+take the check as a parameter. Each error in the semantics cases now names
+its cause: a malformed
 run record, a metrics time that does not parse, or an injected read failure.
-`TestSelectiveMetrics_Oracle` runs the prototype through them, so its
+`TestSelectiveMetrics_Semantics` runs the prototype through them, so its
 expected results come from the current query's tests, not from the prototype.
-On every oracle and clock-step fixture, the check also requires the
+On every semantics and clock-step fixture, the check also requires the
 prototype's whole record to equal the current query's, field by field, or
 its error text to match. Every row passes, with no mismatch. The
 unreadable-record checks require the cause alone, the injected read
@@ -574,7 +575,7 @@ and the one-hour boundary. Further tests cover what the rows cannot:
   with event snapshots to list its partitions, find no metrics partition,
   load no manifest beyond the head, and answer by its end records.
 - `TestSelectiveMetrics_IncompleteIndexFallback` holds the prototype to the
-  oracle and to the current query's records on an unmigrated format 1.2.0
+  semantics cases and to the current query's records on an unmigrated format 1.2.0
   dataset, where `IndexComplete` reports false, and requires the complete
   scan.
 - `TestSelectiveMetrics_MissingPartitionCopy` removes the partition copy of
@@ -867,8 +868,8 @@ A bounded production change, for the owner's decision and not made here:
    §`stats metrics`.
 
 Acceptance: the budgets above, held by `TestSelectiveMetricsCost` against
-the production query on the fixtures and layouts measured here. Every oracle
-row, the whole-record comparison, the snapshot order and tie, the
+the production query on the fixtures and layouts measured here. Every semantics
+case, the whole-record comparison, the snapshot order and tie, the
 unreadable-manifest and mixed-snapshot cases, the concurrent append, the
 missing partition copy, and the fallback, run against the production query.
 
