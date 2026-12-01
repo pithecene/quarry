@@ -507,6 +507,35 @@ codec, the dataset's compressor and checksum, and Lode's default path names.
   across that boundary must restore the dataset as it was before the first
   format 1.2.0 snapshot commit. A run record that `index rebuild` backfills is
   no snapshot commit.
+- Quarry v0.20.4 and earlier do not support format 1.3.0 and do not refuse
+  it. Lode v0.18.7, which Quarry v0.20.4 uses, checks no list of allowed
+  format versions, ignores manifest fields that it does not know, and compares
+  neither the format version nor the publication protocol with a writer's
+  settings. Two risks follow, and they differ:
+  - An older Quarry writer appends commits without partition references.
+    After such a commit, Lode's reads with `RequireComplete` fail with
+    `ErrIndexIncomplete`, `IndexComplete` reports false, and Lode's writers
+    refuse further commits with `ErrSettingsMismatch` (Lode
+    `CONTRACT_LAYOUT.md`).
+  - An older `quarry prune`, or another maintenance process built on Lode
+    v0.18.7 or earlier, expires snapshots in a dataset whose partition
+    references and index marker it does not know, and with `--sweep-grace`
+    it also sweeps that dataset. No release supports that combination.
+- Before Lode's `maintain.MigrateIndexFirst` migrates a dataset in place,
+  every older Quarry writer and every older prune MUST be stopped and kept
+  from the dataset. Where that cannot be guaranteed, the migration targets a
+  new dataset name instead. A run record that names an older Quarry version
+  does not show that no older process is still running.
+- `maintain.MigrateIndexFirst(ctx, factory, id, maintain.WithDryRun())`
+  previews the migration and writes nothing. After the migration,
+  `inspect.VerifyDataset` checks the dataset, and its report must be
+  `Healthy()` with `IndexComplete` true. That check is structural: it reads
+  manifests, partition references, tombstones, and the index marker, and
+  verifies no data object checksum.
+- No downgrade across format 1.3.0 is supported. Returning to Quarry v0.20.4
+  or earlier after a migration, or after the first format 1.3.0 snapshot
+  commit, requires restoring the dataset as it was before that point, or
+  keeping a dataset that was never migrated.
 
 ---
 
