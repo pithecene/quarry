@@ -463,41 +463,44 @@ func TestProgress_ReportsAfterTheIntervalBelowTheStride(t *testing.T) {
 	}
 }
 
-// With the clock held still, 199 candidates take a stride of 2: 100 updates,
-// the last at 199. A stride rounded down to 1 would report 199.
-func TestProgress_StrideRoundsUpForAnUnevenCount(t *testing.T) {
+// With the clock held still, the stride rounds up without overflowing: 199
+// candidates take a stride of 2 (100 updates, the last at 199, where a stride
+// rounded down would report 199), and math.MaxInt candidates keep a large
+// stride, so one run below it reports nothing.
+func TestProgress_StrideRoundsUpWithoutOverflow(t *testing.T) {
 	t.Parallel()
-	clock := time.Unix(0, 0)
-	var log progressLog
-	p := newProgress(log.record, true)
-	p.now = func() time.Time { return clock }
-	p.start, p.reportedAt = clock, clock
-	p.listed(199)
-	var r Report
-	for range 199 {
-		r.RunsScanned++
-		r.NotDue++
-		p.examined(&r)
+	cases := []struct {
+		name               string
+		candidates, runs   int
+		updates, lastCount int
+	}{
+		{"uneven count", 199, 199, 100, 199},
+		{"count too large to reach", math.MaxInt, 1, 0, 0},
 	}
-	if n := len(log.events); n != 100 {
-		t.Fatalf("199 runs reported %d updates, want 100", n)
-	}
-	if end := log.last().Examined; end != 199 {
-		t.Fatalf("the last update is at %d, want 199", end)
-	}
-
-	// A count too large to reach keeps a large stride rather than overflowing
-	// to a stride of 1: one run below it reports nothing.
-	var huge progressLog
-	q := newProgress(huge.record, true)
-	q.now = func() time.Time { return clock }
-	q.start, q.reportedAt = clock, clock
-	q.listed(math.MaxInt)
-	q.examined(&Report{RunsScanned: 1, NotDue: 1})
-	if len(huge.events) != 0 {
-		t.Fatalf("one of math.MaxInt candidates reported %d updates, want none", len(huge.events))
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := time.Unix(0, 0)
+			var log progressLog
+			p := newProgress(log.record, true)
+			p.now = func() time.Time { return clock }
+			p.start, p.reportedAt = clock, clock
+			p.listed(tc.candidates)
+			var r Report
+			for range tc.runs {
+				r.RunsScanned++
+				r.NotDue++
+				p.examined(&r)
+			}
+			if n := len(log.events); n != tc.updates {
+				t.Fatalf("%d runs reported %d updates, want %d", tc.runs, n, tc.updates)
+			}
+			if tc.updates > 0 && log.last().Examined != tc.lastCount {
+				t.Fatalf("the last update is at %d, want %d", log.last().Examined, tc.lastCount)
+			}
+		})
 	}
 }
+
 
 // A panic inside the prune propagates, and no ProgressFinished announces an
 // outcome the prune never returned.
