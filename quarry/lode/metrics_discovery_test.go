@@ -313,14 +313,15 @@ func TestSelectiveMetrics_SnapshotOrder(t *testing.T) {
 	snap := func(id string, created time.Time) *lode.Snapshot {
 		return &lode.Snapshot{ID: lode.SnapshotID(id), Manifest: &lode.Manifest{CreatedAt: created}}
 	}
-	// In (Partition, ID) order a listing could yield, IDs descending.
-	got := []*lode.Snapshot{snap("300-c", same), snap("200-b", same), snap("100-a", same.Add(-time.Second))}
+	// The equal-time pair arrives in descending ID order, and the earliest
+	// snapshot has the greatest ID, so neither key alone gives the order.
+	got := []*lode.Snapshot{snap("300-c", same), snap("200-b", same), snap("900-z", same.Add(-time.Second))}
 	slices.SortFunc(got, snapshotOrder)
 	var ids []lode.SnapshotID
 	for _, s := range got {
 		ids = append(ids, s.ID)
 	}
-	if want := []lode.SnapshotID{"100-a", "200-b", "300-c"}; !slices.Equal(ids, want) {
+	if want := []lode.SnapshotID{"900-z", "200-b", "300-c"}; !slices.Equal(ids, want) {
 		t.Errorf("order %v, want %v", ids, want)
 	}
 }
@@ -639,47 +640,55 @@ func TestSelectiveMetrics_IncompleteIndexFallback(t *testing.T) {
 	}
 }
 
-// TestSelectiveMetrics_MixedSourceSnapshot holds a snapshot whose metrics
-// record names source a and whose other record names source b. The current
-// query matches the metrics and source predicates against different objects,
-// so a query of source b reads that snapshot and then drops its records; the
-// prototype finds no metrics partition of source b and never reads it. The
-// answers agree, the data reads differ, and an unreadable data object of that
+// TestSelectiveMetrics_MixedSnapshot holds a snapshot whose metrics record
+// and other record differ in a filtered field: the source, or the run ID.
+// The current query matches the metrics predicate and each filter's
+// predicate against any of a snapshot's objects, not the same one, so a
+// query of the other record's source or run reads that snapshot and then
+// drops its records. The prototype requires both on one metrics partition,
+// finds none, and never reads it. The answers agree; the prototype saves the
+// snapshot's read (its object Gets, its manifest reload and its pointer
+// read), which checkIndexedCost counts; and an unreadable data object of that
 // snapshot fails the current query alone.
-func TestSelectiveMetrics_MixedSourceSnapshot(t *testing.T) {
+func TestSelectiveMetrics_MixedSnapshot(t *testing.T) {
 	t.Parallel()
-	f := newMetricsFixture(t)
-	f.ended("b", "b0", at(1), true)
-	c := f.client("a", "h1")
-	record := toMetricsRecordMap(metrics.Snapshot{RunID: "h1", Policy: "strict"}, c.config, at(3))
-	other := maps.Clone(record)
-	other["source"], other["record_kind"], other["event_type"] = "b", RecordKindEvent, "item"
-	snap, err := c.dataset.Write(t.Context(), lode.R(record, other), c.snapshotMetadata())
-	if err != nil {
-		t.Fatal(err)
-	}
-	checkSelective(t, f.store, "", "a", "h1@"+ts(at(3)))
-	checkSelective(t, f.store, "", "b", "b0@"+ts(at(1)))
-	m := newMetricsMeter(f.store)
 	for _, tc := range []struct {
-		name       string
-		query      metricsQuery
-		dataGets   int64
-		unreadable string
+		name          string
+		field, value  string // of the other record
+		runID, source string // of the query
+		want          string
+		probes        int64 // partitions under the source prefix
 	}{
-		{"current", QueryLatestMetrics, int64(len(snap.Objects)), "error(read)"},
-		{"selective", selectiveLatestMetrics, 0, "b0@" + ts(at(1))},
+		{"another source", "source", "b", "", "b", "b0@" + ts(at(1)), 1},
+		{"another run", "run_id", "h2", "h2", "", "none", 0},
 	} {
-		m.fail = nil
-		latestOf(t, tc.query, m, "", "b")
-		if got := m.take().get("Get", classData); got != tc.dataGets {
-			t.Errorf("%s: %d data Gets, want %d", tc.name, got, tc.dataGets)
-		}
-		m.fail = func(key string) bool { return keyClass(key) == classData && strings.Contains(key, string(snap.ID)) }
-		if got := latestOf(t, tc.query, m, "", "b"); got != tc.unreadable {
-			t.Errorf("%s with its data unreadable: latest = %s, want %s", tc.name, got, tc.unreadable)
-		}
-		m.take()
+		t.Run(tc.name, func(t *testing.T) {
+			f := newMetricsFixture(t)
+			f.ended("b", "b0", at(1), true)
+			c := f.client("a", "h1")
+			record := toMetricsRecordMap(metrics.Snapshot{RunID: "h1", Policy: "strict"}, c.config, at(3))
+			other := maps.Clone(record)
+			other[tc.field], other["record_kind"], other["event_type"] = tc.value, RecordKindEvent, "item"
+			snap, err := c.dataset.Write(t.Context(), lode.R(record, other), c.snapshotMetadata())
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkSelective(t, f.store, "", "a", "h1@"+ts(at(3)))
+			checkSelective(t, f.store, tc.runID, tc.source, tc.want)
+			current := toDiscoveryCost(measureQuery(t, QueryLatestMetrics, f, tc.runID, tc.source))
+			selective := toDiscoveryCost(measureQuery(t, selectiveLatestMetrics, f, tc.runID, tc.source))
+			checkIndexedCost(t, tc.name, current, selective, costTerms{
+				snapshots: 1, q: tc.probes, skippedReads: 1, skippedObjects: int64(len(snap.Objects)),
+			})
+			m := newMetricsMeter(f.store)
+			m.fail = func(key string) bool { return keyClass(key) == classData && strings.Contains(key, string(snap.ID)) }
+			if got := latestOf(t, QueryLatestMetrics, m, tc.runID, tc.source); got != "error(read)" {
+				t.Errorf("current with the data unreadable: latest = %s, want error(read)", got)
+			}
+			if got := latestOf(t, selectiveLatestMetrics, m, tc.runID, tc.source); got != tc.want {
+				t.Errorf("selective with the data unreadable: latest = %s, want %s", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -765,7 +774,7 @@ func TestSelectiveMetricsCost(t *testing.T) {
 						t.Errorf("%s %+v %s: selective %+v, current %+v; want equal, with the head's manifest Get alone", layout.name, s, q.name, selective, current)
 					}
 				case layout.name == "fresh":
-					checkIndexedCost(t, s, q.name, current, selective)
+					checkIndexedCost(t, fmt.Sprintf("fresh %+v %s", s, q.name), current, selective, shapeTerms(s, q.name))
 				default:
 					checkFallbackCost(t, s, q.name, current, selective)
 				}
@@ -782,37 +791,54 @@ func TestSelectiveMetricsCost(t *testing.T) {
 	}
 }
 
-// checkIndexedCost holds the prototype on a fresh dataset to the current
-// query's calls with these changes, for P metrics partitions listed, M
-// manifests those listings yield, S snapshots in the dataset, and Q
-// partitions whose references a source-prefixed ListPartitions probes:
-// P more Lists (and the dataset-wide listing in place of the segments
-// listing), S - M fewer manifest Gets, Q more Exists, and P + 1 more metadata
-// Gets, one per Manifests call and one for the check after the listings.
-// Pages differ by P plus the pages the two listings differ by; the log
-// reports them.
-func checkIndexedCost(t *testing.T, s costShape, query string, current, selective discoveryCost) {
-	t.Helper()
-	snapshots := int64(s.legacy + s.unrelated + s.itemized)
-	var p, m, q int64
+// costTerms are the terms by which the prototype's calls differ from the
+// current query's on an index-complete dataset whose head pointer names a
+// live head the view has confirmed complete.
+type costTerms struct {
+	snapshots      int64 // S: snapshots in the dataset
+	p              int64 // P: metrics partitions listed
+	m              int64 // M: manifests those listings yield
+	q              int64 // Q: Exists probes of a source-prefixed ListPartitions
+	skippedReads   int64 // snapshots the current query reads and the prototype skips
+	skippedObjects int64 // their data objects
+}
+
+// shapeTerms are the terms of a query on a writeCostDataset shape, where
+// every snapshot lies in one partition and every newest reference is live.
+func shapeTerms(s costShape, query string) costTerms {
+	k := costTerms{snapshots: int64(s.legacy + s.unrelated + s.itemized)}
 	switch query {
 	case "run=historical":
-		p, m = 1, 1
+		k.p, k.m = 1, 1
 	case "source=modern":
-		q = int64(s.itemized)
+		k.q = int64(s.itemized)
 	case "source=historical":
-		p, m, q = int64(s.legacy), int64(s.legacy), int64(s.legacy)
+		k.p, k.m, k.q = int64(s.legacy), int64(s.legacy), int64(s.legacy)
 	case "unscoped":
-		p, m = int64(s.legacy), int64(s.legacy)
+		k.p, k.m = int64(s.legacy), int64(s.legacy)
 	}
+	return k
+}
+
+// checkIndexedCost holds the prototype to the current query's calls with
+// these changes: P more Lists (and the dataset-wide listing in place of the
+// segments listing); S - M fewer manifest Gets; Q more Exists; P + 1 more
+// metadata Gets, one per Manifests call and one for the check after the
+// listings; and, for each snapshot read it skips, one manifest Get and one
+// pointer Get fewer, with one data Get fewer per object. Pages differ by
+// the leaf listings and the pages the two listings differ by; the log
+// reports them.
+func checkIndexedCost(t *testing.T, label string, current, selective discoveryCost, k costTerms) {
+	t.Helper()
 	want := current
-	want.Lists += p
-	want.ManifestGets -= snapshots - m
-	want.Exists += q
-	want.OtherGets += p + 1
+	want.Lists += k.p
+	want.ManifestGets -= k.snapshots - k.m + k.skippedReads
+	want.Exists += k.q
+	want.OtherGets += k.p + 1 - k.skippedReads
+	want.DataGets -= k.skippedObjects
 	want.Keys, want.MaxList, want.Pages = selective.Keys, selective.MaxList, selective.Pages
 	if selective != want {
-		t.Errorf("fresh %+v %s: selective %+v, want %+v", s, query, selective, want)
+		t.Errorf("%s: selective %+v, want %+v", label, selective, want)
 	}
 }
 
