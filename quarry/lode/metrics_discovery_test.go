@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -14,19 +15,40 @@ import (
 	"github.com/pithecene/lode/lode"
 )
 
+// How selective discovery found its candidate snapshots.
+const (
+	pathIndexed     = "indexed"                                // metrics partitions alone
+	pathNotComplete = "fallback: IndexComplete false"          // before any listing
+	pathIncomplete  = "fallback: ErrIndexIncomplete"           // from a Manifests call
+	pathRecheck     = "fallback: IndexComplete false at check" // after the listings
+)
+
+// discovery is one run of the selective discovery prototype, with what a
+// test needs to see of it.
+type discovery struct {
+	noRecheck bool   // skip the check of IndexComplete after the listings
+	path      string // how the run found its candidates
+	leaves    int    // metrics partitions whose manifests the run listed
+}
+
 // selectiveLatestMetrics is a test-only prototype of QueryLatestMetrics with
 // selective discovery of metrics snapshots. It reads end records as the
 // query does. In place of ds.Snapshots(), it lists the dataset's partitions
 // through Lode's public API and loads the manifests of the partitions that end
-// in event_type=metrics alone, with RequireComplete. When IndexComplete
-// reports false, or a listing yields lode.ErrIndexIncomplete, it falls back
-// to ds.Snapshots(), so an unindexed dataset keeps the complete scan.
+// in event_type=metrics alone, with RequireComplete. It then checks
+// IndexComplete again. When IndexComplete reports false at either check, or a
+// listing yields lode.ErrIndexIncomplete, it falls back to ds.Snapshots(), so
+// an unindexed dataset keeps the complete scan.
 //
-// Proposed semantic change, for the owner's decision: a manifest outside the
-// metrics partitions is never loaded, so the query no longer fails when such a
-// manifest cannot be read. Every manifest it does load is validated and fails
-// the query when it cannot be read.
+// Proposed semantic change, for the owner's decision: a manifest that neither
+// opening the dataset nor partition discovery loads is never read, so the
+// query no longer fails when such a manifest cannot be read. Every manifest it
+// does load is validated and fails the query when it cannot be read.
 func selectiveLatestMetrics(ctx context.Context, factory lode.Factory[lode.RangeStore], dataset, runID, source string) (map[string]any, error) {
+	return new(discovery).latest(ctx, factory, dataset, runID, source)
+}
+
+func (d *discovery) latest(ctx context.Context, factory lode.Factory[lode.RangeStore], dataset, runID, source string) (map[string]any, error) {
 	filter := Config{Dataset: dataset, RunID: runID, Source: source}
 	ds, store, ok, err := openReadStore(ctx, dataset, factory)
 	if err != nil {
@@ -37,7 +59,7 @@ func selectiveLatestMetrics(ctx context.Context, factory lode.Factory[lode.Range
 		return nil, err
 	}
 	if ok && (runID == "" || pick.record == nil) {
-		snapshots, err := metricsCandidates(ctx, ds, filter)
+		snapshots, err := d.candidates(ctx, ds, filter)
 		if err != nil {
 			return nil, err
 		}
@@ -49,6 +71,91 @@ func selectiveLatestMetrics(ctx context.Context, factory lode.Factory[lode.Range
 		return nil, ErrNoMetricsFound
 	}
 	return pick.record, nil
+}
+
+// candidates returns the snapshots with metrics records that can match
+// filter, in Lode's snapshot order: by creation time, then by ID.
+func (d *discovery) candidates(ctx context.Context, ds *lode.RecordView[lode.D], filter Config) ([]*lode.Snapshot, error) {
+	complete, err := ds.IndexComplete(ctx)
+	if err != nil {
+		return nil, WrapReadError(err, "quarry/index")
+	}
+	d.path = pathNotComplete
+	if complete {
+		snapshots, err := d.indexed(ctx, ds, filter)
+		switch {
+		case errors.Is(err, lode.ErrIndexIncomplete):
+			d.path = pathIncomplete
+		case err != nil:
+			return nil, err
+		default:
+			// An older writer's append that completed after the first check,
+			// and that no listing saw, leaves the index incomplete now.
+			if !d.noRecheck {
+				complete, err = ds.IndexComplete(ctx)
+				if err != nil {
+					return nil, WrapReadError(err, "quarry/index")
+				}
+			}
+			if complete {
+				d.path = pathIndexed
+				return snapshots, nil
+			}
+			d.path = pathRecheck
+		}
+	}
+	all, err := ds.Snapshots(ctx)
+	if err != nil {
+		return nil, WrapReadError(err, "quarry/snapshots")
+	}
+	return metricsSnapshots(all, filter), nil
+}
+
+// indexed lists the partitions, narrowed to the source when filter names
+// one, and loads the manifests of each metrics partition with
+// RequireComplete. It returns lode.ErrIndexIncomplete unwrapped.
+func (d *discovery) indexed(ctx context.Context, ds *lode.RecordView[lode.D], filter Config) ([]*lode.Snapshot, error) {
+	var prefix string
+	if filter.Source != "" {
+		prefix = "source=" + encode(filter.Source) + "/"
+	}
+	parts, err := ds.ListPartitions(ctx, lode.PartitionListOptions{Prefix: prefix})
+	if err != nil {
+		return nil, WrapReadError(err, "quarry/partitions/"+prefix)
+	}
+	var out []*lode.Snapshot
+	seen := map[lode.SnapshotID]bool{}
+	for _, part := range parts {
+		if !isMetricsPartition(part.String(), filter) {
+			continue
+		}
+		d.leaves++
+		for loaded, err := range ds.Manifests(ctx, part, lode.ManifestListOptions{Prefetch: listPrefetch, RequireComplete: true}) {
+			if errors.Is(err, lode.ErrIndexIncomplete) {
+				return nil, err
+			}
+			if err != nil {
+				return nil, WrapReadError(err, "quarry/partitions/"+part.String())
+			}
+			if !seen[loaded.Ref.ID] {
+				seen[loaded.Ref.ID] = true
+				out = append(out, &lode.Snapshot{ID: loaded.Ref.ID, Manifest: loaded.Manifest})
+			}
+		}
+	}
+	slices.SortFunc(out, func(a, b *lode.Snapshot) int {
+		return cmp.Or(a.CreatedAt.Compare(b.CreatedAt), strings.Compare(string(a.ID), string(b.ID)))
+	})
+	return metricsSnapshots(out, filter), nil
+}
+
+// isMetricsPartition reports whether a leaf partition path of Quarry's
+// layout (source/category/day/run_id/event_type) holds metrics records that
+// can match filter's run.
+func isMetricsPartition(path string, filter Config) bool {
+	segments := strings.Split(path, "/")
+	return segments[len(segments)-1] == "event_type=metrics" &&
+		(filter.RunID == "" || slices.Contains(segments, "run_id="+encode(filter.RunID)))
 }
 
 // latestPick keeps the latest metrics as QueryLatestMetrics selects them:
@@ -125,137 +232,248 @@ func recordRun(dataset string, record lode.D) Config {
 	return Config{Dataset: dataset, Source: field("source"), Category: field("category"), Day: field("day"), RunID: field("run_id")}
 }
 
-// metricsCandidates returns the snapshots with metrics records that can
-// match filter, in Lode's snapshot order: by creation time, then by ID.
-func metricsCandidates(ctx context.Context, ds *lode.RecordView[lode.D], filter Config) ([]*lode.Snapshot, error) {
-	complete, err := ds.IndexComplete(ctx)
+// unindexedAppend commits a metrics record as a format 1.2.0 writer leaves
+// it between its commit and its partition copy: a canonical manifest at the
+// head, with no partition reference and no partition copy.
+func (f *metricsFixture) unindexedAppend(source, runID string, ts time.Time) *lode.Snapshot {
+	f.tb.Helper()
+	snap := f.legacy(source, runID, ts, "")
+	f.downgrade("datasets/quarry/segments/"+string(snap.ID)+"/manifest.json", nil)
+	keys, err := f.store.List(f.tb.Context(), "datasets/quarry/partitions/")
 	if err != nil {
-		return nil, WrapReadError(err, "quarry/index")
+		f.tb.Fatal(err)
 	}
-	if complete {
-		snapshots, err := indexedMetricsSnapshots(ctx, ds, filter)
-		if !errors.Is(err, lode.ErrIndexIncomplete) {
-			return snapshots, err
+	for _, key := range keys {
+		if strings.HasSuffix(key, "/segments/"+string(snap.ID)+"/reference") {
+			f.remove(key)
 		}
 	}
-	all, err := ds.Snapshots(ctx)
-	if err != nil {
-		return nil, WrapReadError(err, "quarry/snapshots")
-	}
-	return metricsSnapshots(all, filter), nil
+	return snap
 }
 
-// indexedMetricsSnapshots lists the partitions, narrowed to the source when
-// filter names one, and loads the manifests of each metrics partition with
-// RequireComplete. It returns lode.ErrIndexIncomplete unwrapped.
-func indexedMetricsSnapshots(ctx context.Context, ds *lode.RecordView[lode.D], filter Config) ([]*lode.Snapshot, error) {
-	var prefix string
-	if filter.Source != "" {
-		prefix = "source=" + encode(filter.Source) + "/"
-	}
-	parts, err := ds.ListPartitions(ctx, lode.PartitionListOptions{Prefix: prefix})
+// snapshotsOf returns the dataset's snapshots in Lode's order.
+func (f *metricsFixture) snapshotsOf() []*lode.Snapshot {
+	f.tb.Helper()
+	ds, _, _, err := openReadStore(f.tb.Context(), "quarry", lode.Use(f.store))
 	if err != nil {
-		return nil, WrapReadError(err, "quarry/partitions/"+prefix)
+		f.tb.Fatal(err)
 	}
-	var out []*lode.Snapshot
-	seen := map[lode.SnapshotID]bool{}
-	for _, part := range parts {
-		if !isMetricsPartition(part.String(), filter) {
-			continue
-		}
-		for loaded, err := range ds.Manifests(ctx, part, lode.ManifestListOptions{Prefetch: listPrefetch, RequireComplete: true}) {
-			if errors.Is(err, lode.ErrIndexIncomplete) {
-				return nil, err
-			}
-			if err != nil {
-				return nil, WrapReadError(err, "quarry/partitions/"+part.String())
-			}
-			if !seen[loaded.Ref.ID] {
-				seen[loaded.Ref.ID] = true
-				out = append(out, &lode.Snapshot{ID: loaded.Ref.ID, Manifest: loaded.Manifest})
-			}
-		}
+	all, err := ds.Snapshots(f.tb.Context())
+	if err != nil {
+		f.tb.Fatal(err)
 	}
-	slices.SortFunc(out, func(a, b *lode.Snapshot) int {
-		return cmp.Or(a.CreatedAt.Compare(b.CreatedAt), strings.Compare(string(a.ID), string(b.ID)))
-	})
-	return metricsSnapshots(out, filter), nil
+	return all
 }
 
-// isMetricsPartition reports whether a leaf partition path of Quarry's
-// layout (source/category/day/run_id/event_type) holds metrics records that
-// can match filter's run.
-func isMetricsPartition(path string, filter Config) bool {
-	segments := strings.Split(path, "/")
-	return segments[len(segments)-1] == "event_type=metrics" &&
-		(filter.RunID == "" || slices.Contains(segments, "run_id="+encode(filter.RunID)))
+// manifestsOf matches every manifest key of a snapshot: its canonical
+// manifest, its partition references, and its partition manifest copies.
+func manifestsOf(id lode.SnapshotID) func(key string) bool {
+	return func(key string) bool {
+		return keyClass(key) == classManifest && strings.Contains(key, "/segments/"+string(id)+"/")
+	}
+}
+
+// checkSelective is the oracleCheck that holds the prototype to want and to
+// the current query's result on the same dataset: the same record, field by
+// field, or the same error.
+func checkSelective(t *testing.T, store lode.RangeStore, runID, source, want string) {
+	t.Helper()
+	current, currentErr := QueryLatestMetrics(t.Context(), lode.Use(store), "quarry", runID, source)
+	selective, selectiveErr := selectiveLatestMetrics(t.Context(), lode.Use(store), "quarry", runID, source)
+	if got := outcome(selective, selectiveErr); got != want {
+		t.Errorf("run %q source %q: latest = %s, want %s", runID, source, got, want)
+	}
+	if !reflect.DeepEqual(selective, current) || fmt.Sprint(selectiveErr) != fmt.Sprint(currentErr) {
+		t.Errorf("run %q source %q: selective %v, %v; current %v, %v", runID, source, selective, selectiveErr, current, currentErr)
+	}
 }
 
 // TestSelectiveMetrics_Oracle holds the prototype to the results that the
-// current query's tests state, not to its own output.
+// current query's tests state, not to its own output, and to the current
+// query's whole record or error on each fixture.
 func TestSelectiveMetrics_Oracle(t *testing.T) {
 	t.Parallel()
-	t.Run("semantics", func(t *testing.T) { checkMetricsOracle(t, selectiveLatestMetrics) })
-	t.Run("clock step", func(t *testing.T) { checkMetricsClockStep(t, selectiveLatestMetrics) })
+	t.Run("semantics", func(t *testing.T) { checkMetricsOracle(t, checkSelective) })
+	t.Run("clock step", func(t *testing.T) { checkMetricsClockStep(t, checkSelective) })
 	t.Run("unreadable records fail", func(t *testing.T) { checkUnreadableRecordFails(t, selectiveLatestMetrics) })
 }
 
-// TestSelectiveMetrics_UnrelatedManifest holds the proposed error semantics:
-// on an index-complete dataset, an unreadable manifest of a snapshot outside
-// the metrics partitions fails the current query and not the prototype; on an
-// unmigrated dataset, the prototype falls back to the complete scan and fails
-// as the current query does.
-func TestSelectiveMetrics_UnrelatedManifest(t *testing.T) {
+// TestSelectiveMetrics_SnapshotIDTie holds both queries to Lode's order of
+// two metrics snapshots with one creation time and one ts: the greater
+// snapshot ID is the later. The partitions sort the other way (run_id=a2
+// before run_id=z1), so the prototype's order comes from its sort alone.
+func TestSelectiveMetrics_SnapshotIDTie(t *testing.T) {
 	t.Parallel()
+	for _, migrated := range []bool{true, false} {
+		t.Run(fmt.Sprintf("migrated=%v", migrated), func(t *testing.T) {
+			f := newMetricsFixture(t)
+			first := f.legacy("a", "z1", at(2), "")
+			second := f.legacy("a", "a2", at(2), "")
+			if first.ID >= second.ID {
+				t.Fatalf("snapshot IDs %s, %s: want the second greater", first.ID, second.ID)
+			}
+			created := first.CreatedAt.UTC().Format(time.RFC3339Nano)
+			sameTime := func(m map[string]any) { m["created_at"] = created }
+			if migrated {
+				f.migrateWith(sameTime)
+			} else {
+				f.unmigratedWith(sameTime)
+			}
+			byID := map[lode.SnapshotID]time.Time{}
+			for _, snap := range f.snapshotsOf() {
+				byID[snap.ID] = snap.CreatedAt
+			}
+			if !byID[first.ID].Equal(byID[second.ID]) {
+				t.Fatalf("CreatedAt %v, %v: want equal", byID[first.ID], byID[second.ID])
+			}
+			for _, source := range []string{"", "a"} {
+				checkSelective(t, f.store, "", source, "a2@"+ts(at(2)))
+			}
+		})
+	}
+}
+
+// TestSelectiveMetrics_ModernOnlyDiscovery holds the prototype on a
+// modern-only history with event snapshots: it lists the partitions, finds
+// no metrics partition, loads no manifest beyond the head, and answers by the
+// end records.
+func TestSelectiveMetrics_ModernOnlyDiscovery(t *testing.T) {
+	t.Parallel()
+	f := newMetricsFixture(t)
+	f.ended("a", "r1", at(1), true)
+	c := f.started("a", "r2")
+	f.events(c, 1, 2, 16)
+	f.endRecord(c, "r2", at(2), true)
+	m := newMetricsMeter(f.store)
+	d := new(discovery)
+	record, err := d.latest(t.Context(), lode.Use[lode.RangeStore](m), "quarry", "", "")
+	cost := m.take()
+	if got := outcome(record, err); got != "r2@"+ts(at(2)) {
+		t.Errorf("latest = %s", got)
+	}
+	if d.path != pathIndexed || d.leaves != 0 {
+		t.Errorf("path %q, %d metrics partitions; want %q, 0", d.path, d.leaves, pathIndexed)
+	}
+	if lists, manifests := cost.get("List", classOther), cost.get("Get", classManifest); lists != 1 || manifests != 1 {
+		t.Errorf("dataset listings %d, manifest Gets %d; want 1 and 1 (all calls %v)", lists, manifests, cost.Calls)
+	}
+}
+
+// unreadableFixture builds a dataset and names the manifest whose reads fail.
+type unreadableFixture func(f *metricsFixture) func(key string) bool
+
+// otherRunsFixture holds an end of source a at 1h, a metrics record of
+// source b at 3h, and event snapshots of runs c1 and then d1 after them.
+func otherRunsFixture(f *metricsFixture) (h1, c1, d1 *lode.Snapshot) {
+	f.ended("a", "r1", at(1), true)
+	h1 = f.legacy("b", "h1", at(3), "")
+	f.events(f.started("c", "c1"), 1, 1, 16)
+	f.events(f.started("d", "d1"), 1, 1, 16)
+	all := f.snapshotsOf()
+	return h1, all[len(all)-2], all[len(all)-1]
+}
+
+// TestSelectiveMetrics_UnreadableManifests holds the proposed error
+// semantics against the current query. An unreadable manifest that the
+// prototype never loads leaves it answering; one it loads fails it: the head,
+// which opening the dataset reads; a canonical-only manifest, which an
+// unscoped ListPartitions loads to find its partitions; and a metrics
+// manifest, even when the clock step skips its data. An unmigrated dataset
+// keeps the complete scan, so the prototype fails as the current query does.
+func TestSelectiveMetrics_UnreadableManifests(t *testing.T) {
+	t.Parallel()
+	h1At := "h1@" + ts(at(3))
+	type query struct{ source, current, selective string }
 	for _, tc := range []struct {
-		name      string
-		unindexed bool
-		want      map[string]string // by query: the current query's result, then the prototype's
+		name    string
+		build   unreadableFixture
+		queries []query
+		noData  bool // no data object is read
 	}{
 		{
-			name: "index-complete",
-			want: map[string]string{"current": "error", "selective": "h1@" + ts(at(3))},
+			name:    "an older event snapshot of another run, index-complete",
+			build:   func(f *metricsFixture) func(string) bool { _, c1, _ := otherRunsFixture(f); return manifestsOf(c1.ID) },
+			queries: []query{{"", "error(read)", h1At}, {"b", "error(read)", h1At}},
 		},
 		{
-			name:      "unmigrated: IndexComplete is false",
-			unindexed: true,
-			want:      map[string]string{"current": "error", "selective": "error"},
+			name: "an older event snapshot of another run, unmigrated",
+			build: func(f *metricsFixture) func(string) bool {
+				_, c1, _ := otherRunsFixture(f)
+				f.unmigrated()
+				return manifestsOf(c1.ID)
+			},
+			queries: []query{{"", "error(read)", "error(read)"}, {"b", "error(read)", "error(read)"}},
+		},
+		{
+			name:    "the head, index-complete",
+			build:   func(f *metricsFixture) func(string) bool { _, _, d1 := otherRunsFixture(f); return manifestsOf(d1.ID) },
+			queries: []query{{"", "error(read)", "error(read)"}, {"b", "error(read)", "error(read)"}},
+		},
+		{
+			name: "the head, unmigrated",
+			build: func(f *metricsFixture) func(string) bool {
+				_, _, d1 := otherRunsFixture(f)
+				f.unmigrated()
+				return manifestsOf(d1.ID)
+			},
+			queries: []query{{"", "error(read)", "error(read)"}, {"b", "error(read)", "error(read)"}},
+		},
+		{
+			name: "the migration's canonical-only activation snapshot",
+			build: func(f *metricsFixture) func(string) bool {
+				otherRunsFixture(f)
+				f.migrate()
+				f.events(f.started("e", "e1"), 1, 1, 16)
+				for _, snap := range f.snapshotsOf() {
+					if len(snap.Objects) == 0 {
+						return manifestsOf(snap.ID)
+					}
+				}
+				f.tb.Fatal("no activation snapshot")
+				return nil
+			},
+			queries: []query{{"", "error(read)", "error(read)"}, {"b", "error(read)", h1At}},
+		},
+		{
+			name: "a metrics manifest whose data the clock step skips, index-complete",
+			build: func(f *metricsFixture) func(string) bool {
+				h1 := f.legacy("b", "h1", at(0), "")
+				f.ended("a", "r1", h1.CreatedAt.Add(3*clockStep), true)
+				f.events(f.started("c", "c1"), 1, 1, 16)
+				return manifestsOf(h1.ID)
+			},
+			queries: []query{{"", "error(read)", "error(read)"}},
+			noData:  true,
+		},
+		{
+			name: "a metrics manifest whose data the clock step skips, unmigrated",
+			build: func(f *metricsFixture) func(string) bool {
+				h1 := f.legacy("b", "h1", at(0), "")
+				f.ended("a", "r1", h1.CreatedAt.Add(3*clockStep), true)
+				f.events(f.started("c", "c1"), 1, 1, 16)
+				f.unmigrated()
+				return manifestsOf(h1.ID)
+			},
+			queries: []query{{"", "error(read)", "error(read)"}},
+			noData:  true,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newMetricsFixture(t)
-			f.ended("a", "r1", at(1), true)
-			f.legacy("b", "h1", at(3), "")
-			c := f.started("c", "c1")
-			f.events(c, 1, 1, 16)
-			// Snapshots of other runs follow, so the head is healthy.
-			f.events(f.started("d", "d1"), 1, 1, 16)
-			if tc.unindexed {
-				f.unmigrated()
-			}
-			ds, _, _, err := openReadStore(t.Context(), "quarry", lode.Use(f.store))
-			if err != nil {
-				t.Fatal(err)
-			}
-			complete, err := ds.IndexComplete(t.Context())
-			if err != nil || complete == tc.unindexed {
-				t.Fatalf("IndexComplete = %v, %v", complete, err)
-			}
-			all, err := ds.Snapshots(t.Context())
-			if err != nil {
-				t.Fatal(err)
-			}
-			// Run records are not snapshots: h1, then c1's events, then d1's.
-			unrelated := "/segments/" + string(all[1].ID) + "/"
+			fail := tc.build(f)
 			m := newMetricsMeter(f.store)
-			m.fail = func(k string) bool { return keyClass(k) == classManifest && strings.Contains(k, unrelated) }
-			for _, q := range []struct {
-				name  string
-				query metricsQuery
-			}{{"current", QueryLatestMetrics}, {"selective", selectiveLatestMetrics}} {
-				for _, source := range []string{"", "b"} {
-					if got := latestOf(t, q.query, m, "", source); got != tc.want[q.name] {
-						t.Errorf("%s, source %q: latest = %s, want %s", q.name, source, got, tc.want[q.name])
+			m.fail = fail
+			for _, q := range tc.queries {
+				for _, impl := range []struct {
+					name  string
+					query metricsQuery
+					want  string
+				}{{"current", QueryLatestMetrics, q.current}, {"selective", selectiveLatestMetrics, q.selective}} {
+					if got := latestOf(t, impl.query, m, "", q.source); got != impl.want {
+						t.Errorf("%s, source %q: latest = %s, want %s", impl.name, q.source, got, impl.want)
+					}
+					if data := m.take().get("Get", classData); tc.noData && data != 0 {
+						t.Errorf("%s, source %q: %d data Gets, want none", impl.name, q.source, data)
 					}
 				}
 			}
@@ -263,32 +481,106 @@ func TestSelectiveMetrics_UnrelatedManifest(t *testing.T) {
 	}
 }
 
-// TestSelectiveMetrics_IncompleteIndexFallback holds the prototype to the
-// oracle on an unmigrated dataset, where it must load every manifest.
-func TestSelectiveMetrics_IncompleteIndexFallback(t *testing.T) {
+// TestSelectiveMetrics_ConcurrentUnindexedAppend commits an older writer's
+// metrics record, unindexed, after the prototype's first IndexComplete and
+// before its ListPartitions. A source-filtered listing then finds no metrics
+// partition, so only the check after the listings sees the append; without
+// that check the prototype misses a record committed before it listed. An
+// unscoped listing loads the canonical-only manifest, so a Manifests call
+// yields ErrIndexIncomplete in mid-query.
+func TestSelectiveMetrics_ConcurrentUnindexedAppend(t *testing.T) {
 	t.Parallel()
-	f := newMetricsFixture(t)
-	f.legacy("a", "h1", at(3), "")
-	f.legacy("b", "h2", at(4), "")
-	f.ended("a", "r1", at(2), true)
-	f.events(f.started("a", "r2"), 1, 2, 16)
-	f.unmigrated()
-	for _, q := range []struct{ runID, source, want string }{
-		{"", "", "h2@" + ts(at(4))}, {"", "a", "h1@" + ts(at(3))}, {"h1", "", "h1@" + ts(at(3))}, {"r1", "", "r1@" + ts(at(2))},
+	for _, tc := range []struct {
+		name      string
+		source    string
+		noRecheck bool
+		want      string
+		path      string
+	}{
+		{"source-filtered, checked after listing", "b", false, "h9@" + ts(at(5)), pathRecheck},
+		{"source-filtered, unchecked: misses the append", "b", true, "b0@" + ts(at(1)), pathIndexed},
+		{"unscoped: ErrIndexIncomplete in mid-query", "", false, "h9@" + ts(at(5)), pathIncomplete},
 	} {
-		if got := latestOf(t, selectiveLatestMetrics, f.store, q.runID, q.source); got != q.want {
-			t.Errorf("run %q source %q: latest = %s, want %s", q.runID, q.source, got, q.want)
-		}
-	}
-	current := measureQuery(t, QueryLatestMetrics, f, "", "")
-	selective := measureQuery(t, selectiveLatestMetrics, f, "", "")
-	if c, s := current.get("Get", classManifest), selective.get("Get", classManifest); s < c {
-		t.Errorf("manifest Gets: selective %d below current %d; want the complete scan", s, c)
+		t.Run(tc.name, func(t *testing.T) {
+			f := newMetricsFixture(t)
+			f.ended("b", "b0", at(1), true)
+			f.events(f.started("b", "b1"), 1, 1, 16)
+			f.ended("a", "r1", at(2), true)
+			f.events(f.started("a", "a1"), 1, 1, 16)
+			m := newMetricsMeter(f.store)
+			appended := false
+			m.onList = func(prefix string) {
+				// ListPartitions' listing is the first under the snapshots.
+				if !appended && (prefix == "datasets/quarry/" || strings.HasPrefix(prefix, "datasets/quarry/partitions/")) {
+					appended = true
+					f.unindexedAppend("b", "h9", at(5))
+				}
+			}
+			d := &discovery{noRecheck: tc.noRecheck}
+			record, err := d.latest(t.Context(), lode.Use[lode.RangeStore](m), "quarry", "", tc.source)
+			if !appended {
+				t.Fatal("the append did not run")
+			}
+			if got := outcome(record, err); got != tc.want || d.path != tc.path {
+				t.Errorf("latest = %s by %q, want %s by %q", got, d.path, tc.want, tc.path)
+			}
+			if f.indexComplete() {
+				t.Error("IndexComplete after the append = true, want false")
+			}
+		})
 	}
 }
 
+// TestSelectiveMetrics_MissingPartitionCopy shows why an unmigrated dataset
+// needs the complete scan: a metrics snapshot whose partition copy is
+// missing, with its canonical manifest in place, is absent from its
+// partition's listing, and RequireComplete refuses that listing. The
+// prototype falls back and still answers with it.
+func TestSelectiveMetrics_MissingPartitionCopy(t *testing.T) {
+	t.Parallel()
+	f := newMetricsFixture(t)
+	h1 := f.legacy("a", "h1", at(3), "")
+	f.legacy("a", "h2", at(1), "")
+	f.ended("a", "r1", at(2), true)
+	f.unmigrated()
+	keys, err := f.store.List(t.Context(), "datasets/quarry/partitions/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var copyKey string
+	for _, key := range keys {
+		if strings.HasSuffix(key, "/segments/"+string(h1.ID)+"/manifest.json") {
+			copyKey = key
+		}
+	}
+	f.remove(copyKey)
+	rel := strings.TrimPrefix(copyKey[:strings.Index(copyKey, "/segments/")], "datasets/quarry/partitions/")
+	part, err := lode.ParsePartitionPath(rel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ds, _, _, err := openReadStore(t.Context(), "quarry", lode.Use(f.store))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for loaded, err := range ds.Manifests(t.Context(), part, lode.ManifestListOptions{}) {
+		t.Errorf("unchecked listing of %s yielded %v, %v; want nothing", rel, loaded.Ref.ID, err)
+	}
+	for _, err := range ds.Manifests(t.Context(), part, lode.ManifestListOptions{RequireComplete: true}) {
+		if !errors.Is(err, lode.ErrIndexIncomplete) {
+			t.Errorf("RequireComplete listing: %v, want ErrIndexIncomplete", err)
+		}
+	}
+	d := new(discovery)
+	record, err := d.latest(t.Context(), lode.Use(f.store), "quarry", "", "")
+	if got := outcome(record, err); got != "h1@"+ts(at(3)) || d.path != pathNotComplete {
+		t.Errorf("latest = %s by %q, want h1 by %q", got, d.path, pathNotComplete)
+	}
+	checkSelective(t, f.store, "", "a", "h1@"+ts(at(3)))
+}
+
 // discoveryShapes vary unrelated history (U), historical metrics records (L),
-// ended runs (R), and event partitions of the modern source apart.
+// ended runs (R), and event partitions of the modern source (I) apart.
 var discoveryShapes = []costShape{
 	{ended: 16, legacy: 16, unrelated: 16, eventSize: 16},
 	{ended: 16, legacy: 16, unrelated: 256, eventSize: 16},
@@ -299,11 +591,17 @@ var discoveryShapes = []costShape{
 
 // discoveryCost is one query's calls, in the columns the comparison reports.
 type discoveryCost struct {
-	Lists, Keys, Pages, Exists, RunGets, ManifestGets, DataGets, OtherGets int64
+	Lists, Keys, MaxList, Pages, Exists, RunGets, ManifestGets, DataGets, OtherGets int64
+}
+
+// Requests is the query's simulated requests: a page per 1,000 listed keys
+// of each List, and each Exists and Get.
+func (d discoveryCost) Requests() int64 {
+	return d.Pages + d.Exists + d.RunGets + d.ManifestGets + d.DataGets + d.OtherGets
 }
 
 func toDiscoveryCost(c metricsCost) discoveryCost {
-	d := discoveryCost{Keys: c.Keys, Pages: c.Pages}
+	d := discoveryCost{Keys: c.Keys, MaxList: c.MaxList, Pages: c.Pages}
 	for call, n := range c.Calls {
 		op, class, _ := strings.Cut(call, " ")
 		switch {
@@ -324,26 +622,46 @@ func toDiscoveryCost(c metricsCost) discoveryCost {
 	return d
 }
 
+// discoveryLayouts are the layouts the comparison measures: a fresh
+// index-complete dataset, and the same history left as a format 1.2.0 writer
+// leaves it, where the prototype falls back.
+var discoveryLayouts = []struct {
+	name    string
+	prepare func(f *metricsFixture)
+}{
+	{"fresh", func(*metricsFixture) {}},
+	{"unmigrated", (*metricsFixture).unmigrated},
+}
+
 // TestSelectiveMetricsCost compares both queries on the same fixtures. Their
-// results agree, and the prototype's manifest Gets stay the same as unrelated
-// history grows.
+// results agree; on fresh datasets the prototype's manifest Gets stay the
+// same as unrelated history grows; on unmigrated datasets the fallback makes
+// the current query's calls plus its two completeness checks.
 func TestSelectiveMetricsCost(t *testing.T) {
 	t.Parallel()
-	byShape := map[costShape]map[string]discoveryCost{}
-	for _, s := range discoveryShapes {
-		f := writeCostDataset(t, s)
-		byShape[s] = map[string]discoveryCost{}
-		for _, q := range costQueries {
-			if c, p := latestOf(t, QueryLatestMetrics, f.store, q.runID, q.source), latestOf(t, selectiveLatestMetrics, f.store, q.runID, q.source); c != p {
-				t.Errorf("%+v %s: selective %s, current %s", s, q.name, p, c)
+	fresh := map[costShape]map[string]discoveryCost{}
+	for _, layout := range discoveryLayouts {
+		for _, s := range discoveryShapes {
+			f := writeCostDataset(t, s)
+			layout.prepare(f)
+			if layout.name == "fresh" {
+				fresh[s] = map[string]discoveryCost{}
 			}
-			current := toDiscoveryCost(measureQuery(t, QueryLatestMetrics, f, q.runID, q.source))
-			selective := toDiscoveryCost(measureQuery(t, selectiveLatestMetrics, f, q.runID, q.source))
-			byShape[s][q.name] = selective
-			t.Logf("R=%d L=%d U=%d I=%d %s:\n  current   %+v\n  selective %+v", s.ended, s.legacy, s.unrelated, s.itemized, q.name, current, selective)
+			for _, q := range costQueries {
+				checkSelective(t, f.store, q.runID, q.source, latestOf(t, QueryLatestMetrics, f.store, q.runID, q.source))
+				current := toDiscoveryCost(measureQuery(t, QueryLatestMetrics, f, q.runID, q.source))
+				selective := toDiscoveryCost(measureQuery(t, selectiveLatestMetrics, f, q.runID, q.source))
+				if layout.name == "fresh" {
+					fresh[s][q.name] = selective
+				} else if q.runID != "m0000" {
+					checkFallbackCost(t, s, q.name, current, selective)
+				}
+				t.Logf("%s R=%d L=%d U=%d I=%d %s:\n  current   %+v requests=%d\n  selective %+v requests=%d",
+					layout.name, s.ended, s.legacy, s.unrelated, s.itemized, q.name, current, current.Requests(), selective, selective.Requests())
+			}
 		}
 	}
-	few, many := byShape[discoveryShapes[0]], byShape[discoveryShapes[1]]
+	few, many := fresh[discoveryShapes[0]], fresh[discoveryShapes[1]]
 	for _, q := range costQueries {
 		if few[q.name].ManifestGets != many[q.name].ManifestGets {
 			t.Errorf("%s: selective manifest Gets %d at U=16, %d at U=256; want no growth", q.name, few[q.name].ManifestGets, many[q.name].ManifestGets)
@@ -351,31 +669,49 @@ func TestSelectiveMetricsCost(t *testing.T) {
 	}
 }
 
+// checkFallbackCost holds the prototype's fallback to the current query's
+// calls, plus one pointer Get and one marker Exists for its IndexComplete.
+func checkFallbackCost(t *testing.T, s costShape, query string, current, selective discoveryCost) {
+	t.Helper()
+	want := current
+	want.OtherGets++
+	want.Exists++
+	if selective != want {
+		t.Errorf("unmigrated %+v %s: selective %+v, want %+v", s, query, selective, want)
+	}
+}
+
 // BenchmarkMetricsDiscoveryRequests reports, per query, the store calls of
 // the current query and of the prototype on the same synthetic in-memory
-// datasets, one at a time. Pages are simulated as 1,000 listed keys.
+// datasets, one query at a time. Pages are simulated as 1,000 listed keys.
 func BenchmarkMetricsDiscoveryRequests(b *testing.B) {
-	for _, s := range discoveryShapes {
-		f := writeCostDataset(b, s)
-		for _, q := range costQueries {
-			for _, impl := range []struct {
-				name  string
-				query metricsQuery
-			}{{"current", QueryLatestMetrics}, {"selective", selectiveLatestMetrics}} {
-				b.Run(fmt.Sprintf("R=%d/L=%d/U=%d/I=%d/%s/%s", s.ended, s.legacy, s.unrelated, s.itemized, q.name, impl.name), func(b *testing.B) {
-					var c discoveryCost
-					for b.Loop() {
-						c = toDiscoveryCost(measureQuery(b, impl.query, f, q.runID, q.source))
-					}
-					b.ReportMetric(float64(c.Lists), "lists/op")
-					b.ReportMetric(float64(c.Keys), "keys-listed/op")
-					b.ReportMetric(float64(c.Pages), "pages-simulated/op")
-					b.ReportMetric(float64(c.Exists), "exists/op")
-					b.ReportMetric(float64(c.RunGets), "run-gets/op")
-					b.ReportMetric(float64(c.ManifestGets), "manifest-gets/op")
-					b.ReportMetric(float64(c.DataGets), "data-gets/op")
-					b.ReportMetric(float64(c.OtherGets), "other-gets/op")
-				})
+	for _, layout := range discoveryLayouts {
+		for _, s := range discoveryShapes {
+			f := writeCostDataset(b, s)
+			layout.prepare(f)
+			for _, q := range costQueries {
+				for _, impl := range []struct {
+					name  string
+					query metricsQuery
+				}{{"current", QueryLatestMetrics}, {"selective", selectiveLatestMetrics}} {
+					name := fmt.Sprintf("%s/R=%d/L=%d/U=%d/I=%d/%s/%s", layout.name, s.ended, s.legacy, s.unrelated, s.itemized, q.name, impl.name)
+					b.Run(name, func(b *testing.B) {
+						var c discoveryCost
+						for b.Loop() {
+							c = toDiscoveryCost(measureQuery(b, impl.query, f, q.runID, q.source))
+						}
+						b.ReportMetric(float64(c.Requests()), "requests/op")
+						b.ReportMetric(float64(c.Lists), "lists/op")
+						b.ReportMetric(float64(c.Keys), "keys-listed/op")
+						b.ReportMetric(float64(c.MaxList), "largest-list/op")
+						b.ReportMetric(float64(c.Pages), "pages-simulated/op")
+						b.ReportMetric(float64(c.Exists), "exists/op")
+						b.ReportMetric(float64(c.RunGets), "run-gets/op")
+						b.ReportMetric(float64(c.ManifestGets), "manifest-gets/op")
+						b.ReportMetric(float64(c.DataGets), "data-gets/op")
+						b.ReportMetric(float64(c.OtherGets), "other-gets/op")
+					})
+				}
 			}
 		}
 	}
