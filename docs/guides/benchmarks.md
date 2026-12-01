@@ -558,9 +558,11 @@ mixed histories. They cover historical metrics records with no start or end
 record, a migrated index-complete dataset, ties, filters, invalid records,
 and the one-hour boundary. Further tests cover what the rows cannot:
 
-- `TestSelectiveMetrics_SnapshotOrder` sorts snapshots with chosen IDs and
-  one creation time, given in descending ID order, and requires creation
-  time first and then the greater ID later.
+- `TestSelectiveMetrics_SnapshotOrder` sorts three snapshots with chosen
+  IDs: a pair with one creation time, given in descending ID order, and an
+  earlier one with the greatest ID, given last. It requires the earlier
+  snapshot first and then the pair by ascending ID, so neither key alone
+  gives the order.
 - `TestSelectiveMetrics_SnapshotIDTie` gives two metrics snapshots one `ts`
   and one `CreatedAt`, by rewriting their manifests before a migration, on
   the migrated and the unmigrated layout. Both queries must take the greater
@@ -824,12 +826,18 @@ On an index-complete dataset, against the current query:
 today's segments listing. The change in requests is therefore
 ΔPages + P + 1 + Q + C + O − (S − M) − 2Xₛ − Xₒ.
 
-The table holds while the head pointer names a live head that the view has
-confirmed complete, and no commit moves it during the query. Lode then
-answers each `IndexComplete` and each `RequireComplete` listing from the
-pointer read alone. When the pointer is missing, or names a head the view
-has not confirmed, Lode loads or resolves the head again for each of those
-calls, at a cost these fixtures do not measure.
+The table holds under two conditions. First, the head pointer names a live
+head that the view has confirmed complete, and no commit moves it during the
+query. Lode then answers each `IndexComplete` and each `RequireComplete`
+listing from the pointer read alone. A commit that moves the pointer once
+adds one load of the new head, at the first check after it; the view
+remembers a head it has confirmed, so later checks read the pointer alone.
+Without a pointer, Lode resolves the head at every check. Second, retention
+expires no snapshot during the query. A metrics partition whose snapshots
+all expire after `ListPartitions` yields nothing, and Lode then confirms that
+the dataset has committed snapshots, with a pointer Get and an `Exists`
+(Lode CONTRACT_READ_API.md §`Manifests`). These fixtures measure neither
+case.
 
 `TestSelectiveMetricsCost` enforces every row of this table but the pages on
 fresh datasets, where C = O = Xₛ = Xₒ = 0, every snapshot lies in one
@@ -873,8 +881,8 @@ the manifest reads of unrelated snapshots, which grow with event history. In
 their place it lists the whole dataset, lists each metrics partition, and
 reads a pointer for each. Under `--source` it also probes a reference per
 partition of the source. It pays when the saved requests exceed the added
-ones, that is when S − M + 2Xₛ + Xₒ > ΔPages + P + 1 + Q + C + O, on the
-stable head pointer the table assumes. In these fixtures
+ones, that is when S − M + 2Xₛ + Xₒ > ΔPages + P + 1 + Q + C + O, under the
+two conditions the table assumes. In these fixtures
 that holds with many unrelated event snapshots: 295 → 72 requests unscoped
 at U = 256. It fails where historical metrics records each have their own
 partition (295 → 792 at L = 256), and on a small dataset (55 → 72).

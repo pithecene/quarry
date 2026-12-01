@@ -675,8 +675,8 @@ func TestSelectiveMetrics_MixedSnapshot(t *testing.T) {
 			}
 			checkSelective(t, f.store, "", "a", "h1@"+ts(at(3)))
 			checkSelective(t, f.store, tc.runID, tc.source, tc.want)
-			current := toDiscoveryCost(measureQuery(t, QueryLatestMetrics, f, tc.runID, tc.source))
-			selective := toDiscoveryCost(measureQuery(t, selectiveLatestMetrics, f, tc.runID, tc.source))
+			current := toDiscoveryCost(measureOutcome(t, QueryLatestMetrics, f, tc.runID, tc.source, tc.want))
+			selective := toDiscoveryCost(measureOutcome(t, selectiveLatestMetrics, f, tc.runID, tc.source, tc.want))
 			checkIndexedCost(t, tc.name, current, selective, costTerms{
 				snapshots: 1, q: tc.probes, skippedReads: 1, skippedObjects: int64(len(snap.Objects)),
 			})
@@ -690,6 +690,17 @@ func TestSelectiveMetrics_MixedSnapshot(t *testing.T) {
 			}
 		})
 	}
+}
+
+// measureOutcome returns the calls of one query, which must have the outcome
+// want as latestOf names it, a record or none.
+func measureOutcome(tb testing.TB, query metricsQuery, f *metricsFixture, runID, source, want string) metricsCost {
+	tb.Helper()
+	m := newMetricsMeter(f.store)
+	if got := latestOf(tb, query, m, runID, source); got != want {
+		tb.Fatalf("run %q source %q: latest = %s, want %s", runID, source, got, want)
+	}
+	return m.take()
 }
 
 // discoveryShapes vary unrelated history (U), historical metrics records (L),
