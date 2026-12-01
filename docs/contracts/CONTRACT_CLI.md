@@ -878,6 +878,22 @@ Flags:
   reclaiming data of writes that never committed once it is older than the
   duration. `0` (the default) skips the sweep
 - `--dry-run`: report what would be removed, without removing anything
+- `--progress`: while the prune runs, write one line to stderr per phase
+  start (`started`), run-count update (`progress`), and phase completion
+  (`finished`). When a prune whose options were accepted returns, a last
+  line gives its outcome (`completed`, `failed`, or `canceled`); options
+  refused before the prune reads storage print the error and no progress
+  line. A signal that ends the process
+  ends the output without that line, as it ends the command without a
+  report. Each line holds the phase (`discovery`, `runs`, `end-records`,
+  `sweep`), the run counts, and the elapsed time, never a run key or an
+  error message. The examined total is `?` until the discovery returns. In
+  a dry run the counts say "would prune". "Missing when read" counts runs
+  whose start record was absent when read: a run removed since the listing,
+  or a `--run-id` that was never stored. Run counts update when about a
+  hundredth of the runs has been examined, or after a run once a second has
+  passed. Without the flag stderr is unchanged, and the flag changes neither
+  stdout nor any decision
 - `--format`, `--no-color`
 
 At least one age flag is required. The prune keeps every run in a state whose flag is not set.

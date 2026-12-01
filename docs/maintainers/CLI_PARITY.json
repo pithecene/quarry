@@ -619,6 +619,12 @@
           "default": "0s",
           "description": "Then sweep the whole dataset, reclaiming uncommitted data older than this, such as 24h; 0 skips the sweep"
         },
+        "progress": {
+          "type": "bool",
+          "required": false,
+          "default": false,
+          "description": "Report the prune's phases and run counts on stderr while it runs"
+        },
         "succeeded-days": {
           "type": "int",
           "required": false,

@@ -9,6 +9,10 @@ and Quarry adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Added
+
+- **`quarry prune --progress`**: the prune reports each phase (`discovery`, `runs`, `end-records`, `sweep`), its run counts, and its outcome on stderr while it runs. The counts match the report, a dry run says "would prune", and no line holds a run key or an error message. Stdout and every prune decision stay the same. Library callers set `retention.Options.Progress`. `CONTRACT_CLI.md` § prune states the flag.
+
 ### Fixed
 
 - **The v0.21.0 upgrade notes no longer claim that older releases reject format `1.3.0`**: no older release supports the format, and operators cannot rely on one to refuse it. Lode v0.18.7, which Quarry v0.20.4 uses, checks no list of allowed format versions and ignores unknown manifest fields. An older writer can append commits without partition references, and an older maintenance process expires or sweeps a dataset whose references it does not know. `CONTRACT_LODE.md` § Writer Settings states the exclusion, cutover, and restore rules.

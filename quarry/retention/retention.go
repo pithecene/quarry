@@ -60,6 +60,14 @@ type Options struct {
 	DryRun bool
 	// Now is the instant ages are measured at.
 	Now time.Time
+	// Progress, when set, receives the prune's progress. Prune calls it
+	// synchronously on its own goroutine, one call at a time, and returns
+	// only after the last call; a call blocks the prune while it runs, so it
+	// must return promptly and must not panic. Reporting reads no storage and
+	// changes no decision. Cancel the context to stop the prune. Options that
+	// Prune refuses report no event; otherwise the last event is one
+	// ProgressFinished.
+	Progress func(Progress)
 }
 
 func (o Options) validate() error {
@@ -186,48 +194,70 @@ func Prune(ctx context.Context, dataset string, factory lode.Factory[lode.RangeS
 	if err := opts.validate(); err != nil {
 		return report, err
 	}
+	// The terminal event follows a return, never a panic unwinding Prune.
+	prog := newProgress(opts.Progress, opts.DryRun)
+	err := pruneDataset(ctx, dataset, factory, opts, prog, &report)
+	prog.finish(&report, err)
+	return report, err
+}
+
+// pruneDataset runs the phases of Prune, recording into report as it goes so
+// that a failure leaves the partial report.
+func pruneDataset(ctx context.Context, dataset string, factory lode.Factory[lode.RangeStore], opts Options, prog *progress, report *Report) error {
+	prog.beginPhase(PhaseDiscovery, report)
 	p, err := newPruner(ctx, dataset, factory, opts)
 	if err != nil {
-		return report, err
+		return err
 	}
 	keys, err := p.keys(ctx)
 	if err != nil {
-		return report, err
+		return err
 	}
 	report.Unparseable = keys.Malformed
+	prog.listed(len(keys.Runs))
+	prog.endPhase(report)
+	prog.beginPhase(PhaseRuns, report)
 	for _, k := range keys.Runs {
 		run, due, err := p.prune(ctx, k)
 		switch {
 		case errors.Is(err, reader.ErrRunNotFound):
+			prog.miss()
+			prog.examined(report)
 			continue // removed since the listing
 		case !due && err != nil:
-			return report, err
+			return err
 		}
 		report.RunsScanned++
 		if !due {
 			report.NotDue++
+			prog.examined(report)
 			continue
 		}
 		// A selected run is reported even when its removal failed, so the
 		// partial report shows how far the removal got.
 		report.add(run)
 		if err != nil {
-			return report, err
+			return err
 		}
+		prog.examined(report)
 	}
+	prog.endPhase(report)
 	// An end record whose start record is gone names no run: an earlier
 	// prune stopped between deleting the two, or the run never started.
+	prog.beginPhase(PhaseEndRecords, report)
 	if !opts.DryRun {
 		if err := p.deleteAll(ctx, keys.OrphanEnds); err != nil {
-			return report, err
+			return err
 		}
 	}
 	report.OrphanEndRecords = len(keys.OrphanEnds)
+	prog.endPhase(report)
 	if opts.SweepGrace > 0 {
+		prog.beginPhase(PhaseSweep, report)
 		sweep, err := p.ds.Sweep(ctx, lode.SweepRequest{Grace: opts.SweepGrace, DryRun: opts.DryRun})
 		report.Sweep = sweepSummary(sweep)
 		if err != nil {
-			return report, fmt.Errorf("sweep: %w", err)
+			return fmt.Errorf("sweep: %w", err)
 		}
 		// Dataset.Sweep never reads the artifact namespace, so the Volumes
 		// and commit index entries of runs without a start record are swept
@@ -236,10 +266,11 @@ func Prune(ctx context.Context, dataset string, factory lode.Factory[lode.RangeS
 		report.Sweep.Volumes, report.Sweep.IndexEntries = swept.volumes, swept.entries
 		report.Sweep.Unparseable = append(report.Sweep.Unparseable, unparseable...)
 		if err != nil {
-			return report, fmt.Errorf("sweep: %w", err)
+			return fmt.Errorf("sweep: %w", err)
 		}
+		prog.endPhase(report)
 	}
-	return report, nil
+	return nil
 }
 
 func sweepSummary(r *lode.SweepReport) *SweepReport {
