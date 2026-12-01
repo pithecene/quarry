@@ -60,6 +60,14 @@ type Options struct {
 	DryRun bool
 	// Now is the instant ages are measured at.
 	Now time.Time
+	// Progress, when set, receives the prune's progress. Prune calls it
+	// synchronously on its own goroutine, one call at a time, and returns
+	// only after the last call; a call blocks the prune while it runs, so it
+	// must return promptly and must not panic. Reporting reads no storage and
+	// changes no decision. Cancel the context to stop the prune. Options that
+	// Prune refuses report no event; otherwise the last event is one
+	// ProgressFinished.
+	Progress func(Progress)
 }
 
 func (o Options) validate() error {
@@ -181,11 +189,14 @@ func (r *Report) add(run Run) {
 // files, then its artifact Volumes, then its start record and its end
 // record. A store error terminates the prune and returns the partial
 // report.
-func Prune(ctx context.Context, dataset string, factory lode.Factory[lode.RangeStore], opts Options) (Report, error) {
-	report := Report{Dataset: dataset, DryRun: opts.DryRun, Runs: []Run{}}
+func Prune(ctx context.Context, dataset string, factory lode.Factory[lode.RangeStore], opts Options) (report Report, err error) {
+	report = Report{Dataset: dataset, DryRun: opts.DryRun, Runs: []Run{}}
 	if err := opts.validate(); err != nil {
 		return report, err
 	}
+	prog := newProgress(opts.Progress, opts.DryRun)
+	defer func() { prog.finish(&report, err) }()
+	prog.beginPhase(PhaseDiscovery, &report)
 	p, err := newPruner(ctx, dataset, factory, opts)
 	if err != nil {
 		return report, err
@@ -195,10 +206,15 @@ func Prune(ctx context.Context, dataset string, factory lode.Factory[lode.RangeS
 		return report, err
 	}
 	report.Unparseable = keys.Malformed
+	prog.listed(len(keys.Runs))
+	prog.endPhase(&report)
+	prog.beginPhase(PhaseRuns, &report)
 	for _, k := range keys.Runs {
 		run, due, err := p.prune(ctx, k)
 		switch {
 		case errors.Is(err, reader.ErrRunNotFound):
+			prog.vanish()
+			prog.examined(&report)
 			continue // removed since the listing
 		case !due && err != nil:
 			return report, err
@@ -206,6 +222,7 @@ func Prune(ctx context.Context, dataset string, factory lode.Factory[lode.RangeS
 		report.RunsScanned++
 		if !due {
 			report.NotDue++
+			prog.examined(&report)
 			continue
 		}
 		// A selected run is reported even when its removal failed, so the
@@ -214,16 +231,21 @@ func Prune(ctx context.Context, dataset string, factory lode.Factory[lode.RangeS
 		if err != nil {
 			return report, err
 		}
+		prog.examined(&report)
 	}
+	prog.endPhase(&report)
 	// An end record whose start record is gone names no run: an earlier
 	// prune stopped between deleting the two, or the run never started.
+	prog.beginPhase(PhaseEndRecords, &report)
 	if !opts.DryRun {
 		if err := p.deleteAll(ctx, keys.OrphanEnds); err != nil {
 			return report, err
 		}
 	}
 	report.OrphanEndRecords = len(keys.OrphanEnds)
+	prog.endPhase(&report)
 	if opts.SweepGrace > 0 {
+		prog.beginPhase(PhaseSweep, &report)
 		sweep, err := p.ds.Sweep(ctx, lode.SweepRequest{Grace: opts.SweepGrace, DryRun: opts.DryRun})
 		report.Sweep = sweepSummary(sweep)
 		if err != nil {
@@ -238,6 +260,7 @@ func Prune(ctx context.Context, dataset string, factory lode.Factory[lode.RangeS
 		if err != nil {
 			return report, fmt.Errorf("sweep: %w", err)
 		}
+		prog.endPhase(&report)
 	}
 	return report, nil
 }

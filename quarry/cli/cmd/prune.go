@@ -30,6 +30,7 @@ func PruneCommand() *cli.Command {
 		&cli.BoolFlag{Name: "dry-run", Usage: "Report the runs that would be removed, without removing anything"},
 		&cli.StringFlag{Name: "run-id", Usage: "Prune only this run (requires --source, --category, and --day)"},
 		&cli.DurationFlag{Name: "sweep-grace", Usage: "Then sweep the whole dataset, reclaiming uncommitted data older than this, such as 24h; 0 skips the sweep"},
+		&cli.BoolFlag{Name: "progress", Usage: "Report the prune's phases and run counts on stderr while it runs"},
 	}
 	for _, f := range pruneAgeFlags {
 		flags = append(flags, &cli.IntFlag{Name: f.name, Usage: f.usage, DefaultText: "unset: keep them"})
@@ -69,6 +70,9 @@ func pruneAction(c *cli.Context) error {
 		SweepGrace: c.Duration("sweep-grace"),
 		DryRun:     c.Bool("dry-run"),
 		Now:        time.Now(),
+	}
+	if c.Bool("progress") {
+		opts.Progress = printPruneProgress
 	}
 
 	// No deadline, as for index rebuild: a prune may cover the whole
@@ -145,4 +149,40 @@ func renderPrune(r *render.Renderer, report retention.Report) error {
 			verb, s.Objects, s.Bytes, s.Orphans, s.Volumes, s.IndexEntries, s.Settled, len(s.Unparseable))
 	}
 	return r.Render(report.Runs)
+}
+
+// printPruneProgress writes one line per progress event to stderr, so the
+// report on stdout stays parseable. A line holds the phase, the run counts,
+// and the elapsed time, and never a run key or an error message: the error
+// reaches stderr once, from the command's exit.
+func printPruneProgress(p retention.Progress) {
+	fmt.Fprintln(os.Stderr, pruneProgressLine(p))
+}
+
+func pruneProgressLine(p retention.Progress) string {
+	elapsed := p.Elapsed.Round(time.Millisecond)
+	switch p.Kind {
+	case retention.ProgressPhaseStarted:
+		return fmt.Sprintf("prune: %s started (%s)", p.Phase, elapsed)
+	case retention.ProgressPhaseFinished:
+		return fmt.Sprintf("prune: %s finished: %s (%s)", p.Phase, pruneCounts(p), elapsed)
+	case retention.ProgressFinished:
+		return fmt.Sprintf("prune: %s in %s: %s (%s)", p.Status, p.Phase, pruneCounts(p), elapsed)
+	}
+	return fmt.Sprintf("prune: %s (%s)", pruneCounts(p), elapsed)
+}
+
+// pruneCounts states the run counts; a dry run says "would prune", since it
+// deleted nothing.
+func pruneCounts(p retention.Progress) string {
+	candidates := "?"
+	if p.Candidates != retention.UnknownCandidates {
+		candidates = fmt.Sprint(p.Candidates)
+	}
+	verb := "pruned"
+	if p.DryRun {
+		verb = "would prune"
+	}
+	return fmt.Sprintf("examined %d of %s runs, %d not due, %s %d, kept %d, %d gone since listed, %d orphaned end records",
+		p.Examined, candidates, p.NotDue, verb, p.Pruned, p.Kept, p.Vanished, p.OrphanEndRecords)
 }

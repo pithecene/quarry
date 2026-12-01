@@ -2,6 +2,8 @@ package cmd
 
 import (
 	"encoding/json"
+	"errors"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -110,5 +112,60 @@ func TestPrune_InvalidOptionsGiveThePlainReason(t *testing.T) {
 				t.Errorf("printed a report for refused options: %s", out)
 			}
 		})
+	}
+}
+
+// --progress writes to stderr only: stdout stays the same parseable report,
+// and no line names a run.
+func TestPrune_ProgressGoesToStderr(t *testing.T) {
+	testutil.Serial(t, "runCLI swaps the process-wide os.Stdout and os.Stderr")
+	root := t.TempDir()
+	writeFSRun(t, root, "run-a")
+	writeFSRun(t, root, "run-b")
+
+	var plain, observed retention.Report
+	var plainErr, observedErr error
+	quiet := captureStderr(t, func() {
+		plain, plainErr = runPrune(t, root, "--succeeded-days", "0", "--dry-run")
+	})
+	logged := captureStderr(t, func() {
+		observed, observedErr = runPrune(t, root, "--succeeded-days", "0", "--dry-run", "--progress")
+	})
+	if plainErr != nil || observedErr != nil {
+		t.Fatalf("prune errors: without progress %v, with progress %v", plainErr, observedErr)
+	}
+	if !reflect.DeepEqual(plain, observed) {
+		t.Fatalf("stdout report with --progress differs:\nwithout %+v\nwith    %+v", plain, observed)
+	}
+	if strings.Contains(quiet, "prune:") {
+		t.Fatalf("stderr without --progress holds progress: %q", quiet)
+	}
+	for _, want := range []string{
+		"prune: discovery started",
+		"prune: runs finished: examined 2 of 2 runs, 0 not due, would prune 1, kept 1",
+		"prune: completed in end-records:",
+	} {
+		if !strings.Contains(logged, want) {
+			t.Errorf("stderr lacks %q:\n%s", want, logged)
+		}
+	}
+	if strings.Contains(logged, "run-a") || strings.Contains(logged, "run-b") || strings.Contains(logged, root) {
+		t.Errorf("progress names a run or the storage path:\n%s", logged)
+	}
+}
+
+func TestPruneProgressLine_SaysWouldPruneOnlyInADryRun(t *testing.T) {
+	t.Parallel()
+	p := retention.Progress{Kind: retention.ProgressRuns, Phase: retention.PhaseRuns, Candidates: retention.UnknownCandidates, Pruned: 2}
+	if line := pruneProgressLine(p); !strings.Contains(line, "pruned 2") || !strings.Contains(line, "of ? runs") {
+		t.Fatalf("real prune line = %q", line)
+	}
+	p.DryRun = true
+	if line := pruneProgressLine(p); !strings.Contains(line, "would prune 2") {
+		t.Fatalf("dry-run line = %q", line)
+	}
+	p.Kind, p.Status, p.Err = retention.ProgressFinished, retention.StatusFailed, errors.New("secret endpoint https://key@host")
+	if line := pruneProgressLine(p); !strings.Contains(line, "prune: failed in runs") || strings.Contains(line, "secret") {
+		t.Fatalf("failed line = %q", line)
 	}
 }
