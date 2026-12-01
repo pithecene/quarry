@@ -292,8 +292,7 @@ reads the end record only when the start record exists
 (`quarry/reader/runs.go`). For a run whose records stay present, today's loop
 makes 2 serial `Get`; with the read ahead, a ruled-out run makes 1 serial
 `Exists` and 3 calls in total, and a run read again makes 2 serial `Get` and
-4 calls in total. A run that another prune removes makes fewer, by the
-records that no longer exist when each read runs. The change would trade
+4 calls in total. The change would trade
 added requests for less serial latency, and its review would weigh both. The
 decisions, the key order of the
 report, and every destructive step stay serial and unchanged: the expiry
