@@ -241,16 +241,6 @@ func (f *metricsFixture) events(c *LodeClient, first, n, size int) {
 	}
 }
 
-// putRecord writes rec as the run's record name, as JSON.
-func (f *metricsFixture) putRecord(run Config, name string, rec any) {
-	f.tb.Helper()
-	raw, err := json.Marshal(rec)
-	if err != nil {
-		f.tb.Fatal(err)
-	}
-	f.put(RunRecordDir(run)+name, string(raw))
-}
-
 func (f *metricsFixture) put(key, body string) {
 	f.tb.Helper()
 	if err := f.store.Put(f.tb.Context(), key, strings.NewReader(body)); err != nil {
@@ -398,19 +388,21 @@ func TestQueryLatestMetrics_Semantics(t *testing.T) {
 			// CONTRACT_RUN.md §End Record: metrics_persisted holds when the metrics
 			// are in a metrics record and the end record holds none.
 			name: "a backfilled end record without metrics leaves its run's metrics record eligible",
-			// The pair is the one CONTRACT_RUN.md §Backfilled Run Records allows:
-			// both records backfilled, the end naming the run's one terminal event.
+			// The rebuild writes the pair (CONTRACT_RUN.md §Backfilled Run Records)
+			// from the run's metrics record and its one terminal event.
 			build: func(f *metricsFixture) {
 				f.legacy("a", "r1", at(1), "")
-				run := Config{Dataset: "quarry", Source: "a", Category: "cat", Day: fixtureDay, RunID: "r1"}
-				start := NewStartRecord(run, &types.RunMeta{RunID: "r1", Attempt: 1}, at(0))
-				start.Backfilled = true
-				f.putRecord(run, StartRecordName, start)
-				terminal := string(types.EventTypeRunComplete)
-				f.putRecord(run, EndRecordName, EndRecord{
-					RecordKind: RecordKindRunEnd, SchemaVersion: RunRecordSchemaVersion, RunID: "r1",
-					EndedAt: formatRecordTime(at(4)), Terminal: &terminal, MetricsPersisted: true, Backfilled: true,
-				})
+				end := &types.EventEnvelope{
+					ContractVersion: types.ContractVersion, EventID: "e1", RunID: "r1", Seq: 1,
+					Type: types.EventTypeRunComplete, Ts: formatRecordTime(at(4)), Attempt: 1, Payload: map[string]any{},
+				}
+				if err := f.client("a", "r1").WriteEvents(f.tb.Context(), "quarry", "r1", []*types.EventEnvelope{end}); err != nil {
+					f.tb.Fatal(err)
+				}
+				report, err := RebuildRunRecords(f.tb.Context(), "quarry", lode.Use(f.store), RebuildOptions{})
+				if err != nil || report.StartsWritten != 1 || report.EndsWritten != 1 {
+					f.tb.Fatalf("rebuild = %+v, %v; want one start and one end written", report, err)
+				}
 			},
 			queries: []query{{"", "", "r1@" + ts(at(1))}, {"r1", "", "r1@" + ts(at(1))}},
 		},
