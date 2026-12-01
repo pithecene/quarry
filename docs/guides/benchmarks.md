@@ -322,6 +322,145 @@ The migrated form lists one more key for each due run's partition, in the
 expiry preview and the inventory alike, because migration keeps the legacy
 manifest copy beside the reference.
 
+## `stats metrics` Request Cost After Migration
+
+`stats metrics` returns one record: the metrics of the run that ended last,
+not an aggregate of runs (CONTRACT_CLI.md §`stats metrics`).
+`QueryLatestMetrics` (`quarry/lode/metrics_query.go`) answers it in three
+steps. First, `endedRuns` lists the run-record namespace, or one source's part
+of it, and keeps each run with both a start and an end record. Next,
+`readEndMetrics` reads each kept end record, 16 at a time. Last, unless a run
+ID was given and its end record answered, it calls `ds.Snapshots()`, which
+loads every snapshot manifest of the dataset, keeps the manifests whose paths
+hold `event_type=metrics` and match the filters, and reads the data of each
+one that committed no more than `clockStep` (one hour) before the latest end
+read so far.
+
+The tests in
+[`quarry/lode/metrics_cost_test.go`](../../quarry/lode/metrics_cost_test.go)
+write runs through the real write path into an in-memory store, with Lode
+v0.19.0. Every figure here is synthetic: a test-only meter counts logical
+calls at the store interface, by class of key (run record, snapshot manifest,
+data object, dataset metadata), with listed keys and bytes read. Pages are
+simulated as 1,000 listed keys. Neither S3 nor the consumer's dataset was
+measured.
+
+### Semantics the tests hold
+
+`TestQueryLatestMetrics_Semantics` states each expected result from the
+contract, as `<run_id>@<ts>`, rather than from a second run of the code:
+
+- **Ordering**: the latest instant wins, an end record's `ended_at` or a
+  metrics record's `ts`, whatever the run's day or commit order.
+- **Precedence**: a run's end record that holds metrics displaces every
+  metrics record of the same run, even a later one. A run-ID query answers
+  with the end record's time.
+- **Ties**: of two end records at one instant the greater run ID wins; an
+  end record beats a metrics record of its instant; of two metrics records
+  at one instant the later snapshot in Lode's order wins.
+- **Filters**: a source filter matches the escaped source exactly; a run
+  filter matches whole run IDs; a filter that matches nothing returns
+  `ErrNoMetricsFound`.
+- **Missing records**: an end record without a start record names no run; a
+  started run without an end record answers by its metrics record; run
+  records without any snapshot still answer.
+- **Invalid records**: a metrics record whose time does not parse, an end
+  record that is not JSON, and an end record with another run's metrics each
+  fail every query that reads them. A filter that excludes such a record
+  leaves it unread.
+- **Migrated dataset**: after `maintain.MigrateIndexFirst`, metrics records
+  that no run record represents still answer.
+
+`TestQueryLatestMetrics_ClockStep` holds the boundary: a metrics record that
+committed exactly one hour before the latest end is read, and one that
+committed a nanosecond earlier is skipped, even when its `ts` is later than
+that end. `TestQueryLatestMetrics_UnreadableRecordFails` makes a read of an
+end record, a data object, or a snapshot manifest fail, and requires the
+query to return that failure rather than skip the record.
+
+### Inconsistencies found, not fixed
+
+- An end record without metrics does not displace its run's metrics record.
+  `readEndMetrics` marks a run as ended only when its end record holds
+  metrics, while the comment above that call says the end record is the
+  run's source and a metrics record counts only without one. The contract
+  does not settle which reading holds; the test records the current one.
+- A run-ID query lists the whole run-record namespace. `endedRuns` narrows
+  the listing by source only, so `--run-id` without `--source` lists every
+  run's start and end record keys, although it reads one end record.
+- The clock step bounds data reads, not manifest reads. Every query that
+  reaches `ds.Snapshots()` loads every manifest of the dataset, including
+  event snapshots that can never hold metrics.
+
+### Cost formulas
+
+For a dataset of R ended runs with metrics, L metrics records that no run
+record represents, and U unrelated event snapshots, S = L + U snapshots,
+`TestQueryLatestMetricsCost` holds each query to these calls, besides the
+fixed calls that open the dataset:
+
+| Query | Run-record `List` | Run-record `Get` | Snapshot `List` | Manifest `Get` | Data `Get` |
+|---|---:|---:|---:|---:|---:|
+| `--run-id` of a run with an end record | 1 | 1 | 0 | 0 | 0 |
+| `--run-id` of a run with only a metrics record | 1 | 0 | 1 | S | 1 |
+| `--source` of runs with end records | 1 | R | 1 | S | 0 |
+| `--source` of metrics records only | 1 | 0 | 1 | S | L |
+| unscoped | 1 | R | 1 | S | 0 |
+
+In these fixtures every end is more than a clock step after every metrics
+record's commit, as after a migration, so no unscoped query reads metrics
+data. The run-record listing returns 2R keys, plus 2 for each started run.
+
+### Where the cost grows
+
+The unscoped query, the one that times out, makes R end-record `Get` calls,
+16 at a time, and S manifest `Get` calls through `ds.Snapshots()`. U
+dominates S on a real dataset, because every committed event batch adds a
+snapshot. Event size does not change the call counts: no event data object
+is read. The listing grows with the run-record keys, at 1,000 keys a page.
+The cost therefore grows with the whole history of the dataset, while the
+answer depends only on the runs that ended last and on a closed set of
+metrics records that releases before v0.20.0 wrote.
+
+`BenchmarkQueryLatestMetricsRequests` reports these counts per query for
+R, L, and U of 16 and 256 and event sizes of 16 and 4,096 bytes:
+
+```bash
+cd quarry && go test -run '^$' -bench BenchmarkQueryLatestMetricsRequests -benchtime=1x ./lode
+```
+
+### Proposed approach with existing primitives
+
+Not implemented here; a later change needs its own authorization and the same
+tests before and after.
+
+Quarry's Hive layout keys partitions as
+`source/category/day/run_id/event_type`, so `event_type` is the last key and
+no single `event_type=metrics` prefix exists. On an index-complete dataset,
+each snapshot has a reference under each of its partitions
+(`datasets/quarry/partitions/<partition>/segments/<id>/reference`). One
+paginated `List` of `datasets/quarry/partitions/`, or of
+`datasets/quarry/partitions/source=<source>/` under `--source`, returns
+every reference. A query could keep the keys whose partition ends in
+`event_type=metrics` and load only those snapshots' manifests, in place of
+`ds.Snapshots()`. The cost becomes ⌈P / 1,000⌉ list pages for P reference
+keys, plus one manifest `Get` per metrics snapshot, in place of S manifest
+`Get` calls.
+
+The completeness argument rests on three facts. First, a metrics record is
+written only into an `event_type=metrics` partition (`toMetricsRecordMap`),
+so every snapshot that holds one has a reference under such a partition.
+Second, an index-complete dataset has a reference for every partition of
+every committed snapshot, which the marker and Lode's read contract state.
+That claim needs a check against Lode's contract before any change relies on
+it. Third, the record fields stay authoritative, so a reference that matches
+by path still passes `matchesMetricsRecord`. The approach does not apply to
+a dataset without the index-complete marker; such a query keeps
+`ds.Snapshots()`. Ties need Lode's snapshot order, which the manifests'
+creation times give for the metrics snapshots alone. The end-record reads
+stay as they are; bounding them would need an order over end records that
+no existing primitive provides.
+
 ## Dataset Compression Under `strict`
 
 `BenchmarkLodeClient_WriteEvents_Compression` in `quarry/lode` measures one
