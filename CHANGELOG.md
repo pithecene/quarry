@@ -15,7 +15,7 @@ and Quarry adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Changed
 
-- **Quarry requires Lode v0.20.0**: Go programs that build on Quarry now resolve Lode v0.20.0. It adds experimental progress observers to `inspect.VerifyDataset` and `maintain.MigrateIndexFirst`. Its format `1.3.0` upgrade rule now matches Quarry's: every older process that can mutate a dataset stops before the earlier of its first format `1.3.0` commit and its migration. Quarry's reads, writes, and prunes behave as before.
+- **Quarry requires Lode v0.20.0**: Lode v0.20.0 adds experimental progress observers to `inspect.VerifyDataset` and `maintain.MigrateIndexFirst`. Its format `1.3.0` upgrade rule now matches Quarry's. Before the earlier of a dataset's first format `1.3.0` commit and its migration, stop every process that predates format `1.3.0` and can mutate the dataset, and keep each one excluded from then on. Quarry's reads, writes, and prunes behave as before.
 
 ### Fixed
 
