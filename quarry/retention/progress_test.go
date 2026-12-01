@@ -413,7 +413,6 @@ func TestPrune_ProgressOfEachErrorExit(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
 			f, cfgs := seed(t)
 			store := tc.store(f, cfgs)
 			store.err = broken
@@ -428,6 +427,9 @@ func TestPrune_ProgressOfEachErrorExit(t *testing.T) {
 			end := log.last()
 			if end.Status != StatusFailed || !errors.Is(end.Err, broken) || end.Phase != tc.phase || countsOf(end) != tc.counts {
 				t.Fatalf("final event = %+v, want failed in %s with counts %v", end, tc.phase, tc.counts)
+			}
+			if tc.phase == PhaseDiscovery && end.Candidates != UnknownCandidates {
+				t.Fatalf("a failed discovery reported %d candidates, want unknown", end.Candidates)
 			}
 			if slices.Contains(log.phases(ProgressPhaseFinished), tc.phase) {
 				t.Fatalf("the failed %s phase reported completion", tc.phase)
@@ -457,5 +459,48 @@ func TestProgress_ReportsAfterTheIntervalBelowTheStride(t *testing.T) {
 	p.examined(&r)
 	if len(log.events) != 1 || log.last().Examined != 2 || log.last().Elapsed != progressInterval {
 		t.Fatalf("after the interval: %+v, want one update of 2 examined at 1s", log.events)
+	}
+}
+
+// With the clock held still, 199 candidates take a stride of 2: 100 updates,
+// the last at 199. A stride rounded down to 1 would report 199.
+func TestProgress_StrideRoundsUpForAnUnevenCount(t *testing.T) {
+	t.Parallel()
+	clock := time.Unix(0, 0)
+	var log progressLog
+	p := newProgress(log.record, true)
+	p.now = func() time.Time { return clock }
+	p.start, p.reportedAt = clock, clock
+	p.listed(199)
+	var r Report
+	for range 199 {
+		r.RunsScanned++
+		r.NotDue++
+		p.examined(&r)
+	}
+	if n := len(log.events); n != 100 || log.last().Examined != 199 {
+		t.Fatalf("199 runs reported %d updates ending at %d, want 100 ending at 199", n, log.last().Examined)
+	}
+}
+
+// A panic inside the prune propagates, and no ProgressFinished announces an
+// outcome the prune never returned.
+func TestPrune_PanicReportsNoFinish(t *testing.T) {
+	t.Parallel()
+	var log progressLog
+	factory := func() (lode.RangeStore, error) { panic("factory exploded") }
+	recovered := func() (r any) {
+		defer func() { r = recover() }()
+		_, _ = Prune(t.Context(), "quarry", factory, Options{Policy: allStates(), DryRun: true, Now: now, Progress: log.record})
+		return nil
+	}()
+	if recovered != "factory exploded" {
+		t.Fatalf("recovered %v, want the factory's panic", recovered)
+	}
+	if got := log.phases(ProgressFinished); len(got) != 0 {
+		t.Fatalf("a panicking prune reported a finish: %+v", log.events)
+	}
+	if len(log.events) != 1 || log.events[0].Kind != ProgressPhaseStarted || log.events[0].Phase != PhaseDiscovery {
+		t.Fatalf("events = %+v, want only the discovery start", log.events)
 	}
 }

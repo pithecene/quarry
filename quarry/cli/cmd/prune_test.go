@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/pithecene/quarry/internal/testutil"
 	"github.com/pithecene/quarry/retention"
@@ -168,5 +169,30 @@ func TestPruneProgressLine_SaysWouldPruneOnlyInADryRun(t *testing.T) {
 	p.Kind, p.Status, p.Err = retention.ProgressFinished, retention.StatusFailed, errors.New("secret endpoint https://key@host")
 	if line := pruneProgressLine(p); !strings.Contains(line, "prune: runs failed: ") || strings.Contains(line, "secret") {
 		t.Fatalf("failed line = %q", line)
+	}
+}
+
+// Every line names the phase and the event and ends with the counts and the
+// elapsed time.
+func TestPruneProgressLine_HoldsEveryField(t *testing.T) {
+	t.Parallel()
+	base := retention.Progress{Phase: retention.PhaseRuns, DryRun: true, Candidates: 5, Examined: 3, Scanned: 3, NotDue: 1, Pruned: 1, Kept: 1, Elapsed: 1500 * time.Millisecond}
+	counts := "examined 3 of 5 runs, 1 not due, would prune 1, kept 1, 0 missing when read, 0 orphaned end records (1.5s)"
+	cases := []struct {
+		kind   retention.ProgressKind
+		status retention.Status
+		want   string
+	}{
+		{retention.ProgressPhaseStarted, "", "prune: runs started: " + counts},
+		{retention.ProgressRuns, "", "prune: runs progress: " + counts},
+		{retention.ProgressPhaseFinished, "", "prune: runs finished: " + counts},
+		{retention.ProgressFinished, retention.StatusCanceled, "prune: runs canceled: " + counts},
+	}
+	for _, tc := range cases {
+		p := base
+		p.Kind, p.Status = tc.kind, tc.status
+		if got := pruneProgressLine(p); got != tc.want {
+			t.Errorf("%s line = %q, want %q", tc.kind, got, tc.want)
+		}
 	}
 }

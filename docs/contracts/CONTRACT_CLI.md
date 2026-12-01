@@ -880,8 +880,10 @@ Flags:
 - `--dry-run`: report what would be removed, without removing anything
 - `--progress`: while the prune runs, write one line to stderr per phase
   start (`started`), run-count update (`progress`), and phase completion
-  (`finished`). When the prune returns, a last line gives its outcome
-  (`completed`, `failed`, or `canceled`). A signal that ends the process
+  (`finished`). When a prune whose options were accepted returns, a last
+  line gives its outcome (`completed`, `failed`, or `canceled`); options
+  refused before the prune reads storage print the error and no progress
+  line. A signal that ends the process
   ends the output without that line, as it ends the command without a
   report. Each line holds the phase (`discovery`, `runs`, `end-records`,
   `sweep`), the run counts, and the elapsed time, never a run key or an
