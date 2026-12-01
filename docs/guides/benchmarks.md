@@ -464,30 +464,42 @@ cd quarry && go test -run '^$' -bench BenchmarkQueryLatestMetricsRequests -bench
 ### Proposed approach with existing primitives
 
 Not implemented here; a later change needs its own authorization and the same
-tests before and after. The proposal stays within Lode's public API. Lode
-owns the `partitions/` prefix, and CONTRACT_LODE.md §Storage Layout lets only
-Lode's API reach what lies under it.
+tests before and after. The proposal stays within Lode's public API.
+CONTRACT_LODE.md §Storage Layout gives Quarry its sidecar `files/` keys under
+`partitions/`, and requires Quarry to discover Lode's snapshots and partition
+references through Lode's API alone.
 
 Quarry's Hive layout keys partitions as
 `source/category/day/run_id/event_type`, so `event_type` is the last key and
 no single `event_type=metrics` prefix exists. A query could first call
 `IndexComplete`. When it reports true, `ListPartitions` returns the partition
-paths, with `Prefix` set to `source=<source>` under `--source`. The query
-keeps the paths that end in `event_type=metrics` and calls `Manifests` on each
-with `RequireComplete`. Those calls check each snapshot's commit and
-ownership. They yield `ErrIndexIncomplete` if an older writer appended an
-unindexed head in the meantime. On that error, or when `IndexComplete`
-reports false, the query keeps `ds.Snapshots()`.
+paths. Under `--source`, its `Prefix` is `source=<Hive-escaped source>/`
+(CONTRACT_LODE.md §Key Encoding), delimited so that `source=a` misses
+`source=ab`. The query keeps the paths that end in `event_type=metrics` and
+calls `Manifests` on each with `RequireComplete`. Those calls check each
+snapshot's commit and ownership. They yield `ErrIndexIncomplete` if an older
+writer appended an unindexed head in the meantime. On that error, or when
+`IndexComplete` reports false, the query keeps `ds.Snapshots()`.
 
-`ListPartitions` lists every key under its prefix: references, data objects,
-and any legacy manifest copies that migration kept. Its pages follow
-⌈K / 1,000⌉ for K such keys, not the reference count alone. For example, 600
-single-partition snapshots with a reference and a data object each take two
-pages. Each `Manifests` call adds its own liveness and completeness checks,
-one listing of its partition, and one manifest `Get` per snapshot there. The
-proposal trades S manifest `Get` calls for those listings and one manifest
-`Get` per metrics snapshot. It pays only where metrics partitions hold few of
-the dataset's snapshots.
+The request budget has separate terms. Without a prefix, `ListPartitions`
+lists the whole `datasets/<id>/` prefix: canonical manifests, references,
+data objects, legacy manifest copies, and run records. With a prefix, it
+lists that source's partition keys alone. Pages follow ⌈K / 1,000⌉ for the K
+keys of the chosen prefix. For example, 600 single-partition snapshots and
+200 ended runs list at least 2,200 keys unscoped, three pages. With a prefix,
+`ListPartitions` also makes `Exists` calls that confirm a live reference for
+each listed partition. A source with 1,000 event partitions and no metrics
+partitions thus costs 1,000 `Exists` calls and no `Manifests` call. Each
+`Manifests` call adds its own liveness and completeness checks, one listing
+of its partition, and one manifest `Get` per snapshot there. The proposal
+pays only where these terms stay below S manifest `Get` calls.
+
+Selective reads change one failure today's query has. If the manifest of an
+older event-only snapshot cannot be read, `ds.Snapshots()` returns that error
+before any filter. A selective query never loads that manifest, so it can
+return metrics instead. That change stays unresolved; a later change must
+decide it, and `TestQueryLatestMetrics_UnreadableRecordFails` covers only a
+metrics snapshot's manifest.
 
 The completeness argument rests on three facts. First, Quarry writes a
 metrics record only into an `event_type=metrics` partition
