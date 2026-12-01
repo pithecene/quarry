@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -13,6 +14,8 @@ import (
 	"time"
 
 	"github.com/pithecene/lode/lode"
+
+	"github.com/pithecene/quarry/metrics"
 )
 
 // How selective discovery found its candidate snapshots.
@@ -143,10 +146,13 @@ func (d *discovery) indexed(ctx context.Context, ds *lode.RecordView[lode.D], fi
 			}
 		}
 	}
-	slices.SortFunc(out, func(a, b *lode.Snapshot) int {
-		return cmp.Or(a.CreatedAt.Compare(b.CreatedAt), strings.Compare(string(a.ID), string(b.ID)))
-	})
+	slices.SortFunc(out, snapshotOrder)
 	return metricsSnapshots(out, filter), nil
+}
+
+// snapshotOrder is Lode's order of snapshots: by creation time, then by ID.
+func snapshotOrder(a, b *lode.Snapshot) int {
+	return cmp.Or(a.CreatedAt.Compare(b.CreatedAt), strings.Compare(string(a.ID), string(b.ID)))
 }
 
 // isMetricsPartition reports whether a leaf partition path of Quarry's
@@ -298,10 +304,34 @@ func TestSelectiveMetrics_Oracle(t *testing.T) {
 	t.Run("unreadable records fail", func(t *testing.T) { checkUnreadableRecordFails(t, selectiveLatestMetrics) })
 }
 
-// TestSelectiveMetrics_SnapshotIDTie holds both queries to Lode's order of
-// two metrics snapshots with one creation time and one ts: the greater
-// snapshot ID is the later. The partitions sort the other way (run_id=a2
-// before run_id=z1), so the prototype's order comes from its sort alone.
+// TestSelectiveMetrics_SnapshotOrder holds the prototype's sort to Lode's
+// order with IDs the test chooses: creation time first, then the greater ID
+// later, whatever order the snapshots arrive in.
+func TestSelectiveMetrics_SnapshotOrder(t *testing.T) {
+	t.Parallel()
+	same := at(2)
+	snap := func(id string, created time.Time) *lode.Snapshot {
+		return &lode.Snapshot{ID: lode.SnapshotID(id), Manifest: &lode.Manifest{CreatedAt: created}}
+	}
+	// In (Partition, ID) order a listing could yield, IDs descending.
+	got := []*lode.Snapshot{snap("300-c", same), snap("200-b", same), snap("100-a", same.Add(-time.Second))}
+	slices.SortFunc(got, snapshotOrder)
+	var ids []lode.SnapshotID
+	for _, s := range got {
+		ids = append(ids, s.ID)
+	}
+	if want := []lode.SnapshotID{"100-a", "200-b", "300-c"}; !slices.Equal(ids, want) {
+		t.Errorf("order %v, want %v", ids, want)
+	}
+}
+
+// TestSelectiveMetrics_SnapshotIDTie holds both queries, end to end, to
+// Lode's order of two metrics snapshots with one creation time and one ts:
+// the greater snapshot ID is the later. Lode takes IDs from the wall clock
+// and offers no clock to inject (CONTRACT_CORE.md §Snapshot ID), so the
+// expected winner comes from the IDs it generated. When the clock runs
+// forward, the partitions sort opposite to the IDs (run_id=a2 before
+// run_id=z1), so the order comes from the sort alone.
 func TestSelectiveMetrics_SnapshotIDTie(t *testing.T) {
 	t.Parallel()
 	for _, migrated := range []bool{true, false} {
@@ -309,8 +339,10 @@ func TestSelectiveMetrics_SnapshotIDTie(t *testing.T) {
 			f := newMetricsFixture(t)
 			first := f.legacy("a", "z1", at(2), "")
 			second := f.legacy("a", "a2", at(2), "")
-			if first.ID >= second.ID {
-				t.Fatalf("snapshot IDs %s, %s: want the second greater", first.ID, second.ID)
+			want := "a2@" + ts(at(2))
+			if first.ID > second.ID {
+				want = "z1@" + ts(at(2))
+				t.Logf("snapshot IDs %s, %s run backward; the partitions sort as the IDs do", first.ID, second.ID)
 			}
 			created := first.CreatedAt.UTC().Format(time.RFC3339Nano)
 			sameTime := func(m map[string]any) { m["created_at"] = created }
@@ -327,7 +359,7 @@ func TestSelectiveMetrics_SnapshotIDTie(t *testing.T) {
 				t.Fatalf("CreatedAt %v, %v: want equal", byID[first.ID], byID[second.ID])
 			}
 			for _, source := range []string{"", "a"} {
-				checkSelective(t, f.store, "", source, "a2@"+ts(at(2)))
+				checkSelective(t, f.store, "", source, want)
 			}
 		})
 	}
@@ -570,10 +602,12 @@ func TestSelectiveMetrics_MissingPartitionCopy(t *testing.T) {
 	for loaded, err := range ds.Manifests(t.Context(), part, lode.ManifestListOptions{}) {
 		t.Errorf("unchecked listing of %s yielded %v, %v; want nothing", rel, loaded.Ref.ID, err)
 	}
+	var yields []error
 	for _, err := range ds.Manifests(t.Context(), part, lode.ManifestListOptions{RequireComplete: true}) {
-		if !errors.Is(err, lode.ErrIndexIncomplete) {
-			t.Errorf("RequireComplete listing: %v, want ErrIndexIncomplete", err)
-		}
+		yields = append(yields, err)
+	}
+	if len(yields) != 1 || !errors.Is(yields[0], lode.ErrIndexIncomplete) {
+		t.Errorf("RequireComplete listing yielded %v, want ErrIndexIncomplete alone", yields)
 	}
 	d := new(discovery)
 	record, err := d.latest(t.Context(), lode.Use(f.store), "quarry", "", "")
@@ -581,6 +615,72 @@ func TestSelectiveMetrics_MissingPartitionCopy(t *testing.T) {
 		t.Errorf("latest = %s by %q, want h1 by %q", got, d.path, pathNotComplete)
 	}
 	checkSelective(t, f.store, "", "a", "h1@"+ts(at(3)))
+}
+
+// TestSelectiveMetrics_IncompleteIndexFallback holds the prototype to the
+// oracle's results and to the current query's records on an unmigrated
+// dataset, where IndexComplete reports false and it keeps the complete scan.
+func TestSelectiveMetrics_IncompleteIndexFallback(t *testing.T) {
+	t.Parallel()
+	f := newMetricsFixture(t)
+	f.legacy("a", "h1", at(3), "")
+	f.legacy("b", "h2", at(4), "")
+	f.ended("a", "r1", at(2), true)
+	f.events(f.started("a", "r2"), 1, 2, 16)
+	f.unmigrated()
+	for _, q := range []struct{ runID, source, want string }{
+		{"", "", "h2@" + ts(at(4))}, {"", "a", "h1@" + ts(at(3))}, {"h1", "", "h1@" + ts(at(3))}, {"r1", "", "r1@" + ts(at(2))},
+	} {
+		checkSelective(t, f.store, q.runID, q.source, q.want)
+	}
+	d := new(discovery)
+	if _, err := d.latest(t.Context(), lode.Use(f.store), "quarry", "", ""); err != nil || d.path != pathNotComplete {
+		t.Errorf("path %q, %v; want %q", d.path, err, pathNotComplete)
+	}
+}
+
+// TestSelectiveMetrics_MixedSourceSnapshot holds a snapshot whose metrics
+// record names source a and whose other record names source b. The current
+// query matches the metrics and source predicates against different objects,
+// so a query of source b reads that snapshot and then drops its records; the
+// prototype finds no metrics partition of source b and never reads it. The
+// answers agree, the data reads differ, and an unreadable data object of that
+// snapshot fails the current query alone.
+func TestSelectiveMetrics_MixedSourceSnapshot(t *testing.T) {
+	t.Parallel()
+	f := newMetricsFixture(t)
+	f.ended("b", "b0", at(1), true)
+	c := f.client("a", "h1")
+	record := toMetricsRecordMap(metrics.Snapshot{RunID: "h1", Policy: "strict"}, c.config, at(3))
+	other := maps.Clone(record)
+	other["source"], other["record_kind"], other["event_type"] = "b", RecordKindEvent, "item"
+	snap, err := c.dataset.Write(t.Context(), lode.R(record, other), c.snapshotMetadata())
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkSelective(t, f.store, "", "a", "h1@"+ts(at(3)))
+	checkSelective(t, f.store, "", "b", "b0@"+ts(at(1)))
+	m := newMetricsMeter(f.store)
+	for _, tc := range []struct {
+		name       string
+		query      metricsQuery
+		dataGets   int64
+		unreadable string
+	}{
+		{"current", QueryLatestMetrics, int64(len(snap.Objects)), "error(read)"},
+		{"selective", selectiveLatestMetrics, 0, "b0@" + ts(at(1))},
+	} {
+		m.fail = nil
+		latestOf(t, tc.query, m, "", "b")
+		if got := m.take().get("Get", classData); got != tc.dataGets {
+			t.Errorf("%s: %d data Gets, want %d", tc.name, got, tc.dataGets)
+		}
+		m.fail = func(key string) bool { return keyClass(key) == classData && strings.Contains(key, string(snap.ID)) }
+		if got := latestOf(t, tc.query, m, "", "b"); got != tc.unreadable {
+			t.Errorf("%s with its data unreadable: latest = %s, want %s", tc.name, got, tc.unreadable)
+		}
+		m.take()
+	}
 }
 
 // discoveryShapes vary unrelated history (U), historical metrics records (L),
@@ -656,13 +756,15 @@ func TestSelectiveMetricsCost(t *testing.T) {
 				checkSelective(t, f.store, q.runID, q.source, latestOf(t, QueryLatestMetrics, f.store, q.runID, q.source))
 				current := toDiscoveryCost(measureQuery(t, QueryLatestMetrics, f, q.runID, q.source))
 				selective := toDiscoveryCost(measureQuery(t, selectiveLatestMetrics, f, q.runID, q.source))
+				if layout.name == "fresh" {
+					fresh[s][q.name] = selective
+				}
 				switch {
 				case q.runID == "m0000": // the end record answers; nothing is discovered
-					if selective != current {
-						t.Errorf("%s %+v %s: selective %+v, current %+v", layout.name, s, q.name, selective, current)
+					if selective != current || selective.ManifestGets != 1 {
+						t.Errorf("%s %+v %s: selective %+v, current %+v; want equal, with the head's manifest Get alone", layout.name, s, q.name, selective, current)
 					}
 				case layout.name == "fresh":
-					fresh[s][q.name] = selective
 					checkIndexedCost(t, s, q.name, current, selective)
 				default:
 					checkFallbackCost(t, s, q.name, current, selective)
