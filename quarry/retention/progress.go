@@ -148,7 +148,9 @@ func (p *progress) listed(n int) {
 		return
 	}
 	p.candidates = n
-	p.stride = max(1, n/progressRunSteps)
+	// The stride rounds up, so the runs phase reports at most progressRunSteps
+	// counts by count.
+	p.stride = max(1, (n+progressRunSteps-1)/progressRunSteps)
 }
 
 // vanish counts a listed run whose records were gone when read.
