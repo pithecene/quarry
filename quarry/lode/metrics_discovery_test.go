@@ -27,17 +27,13 @@ import (
 // manifest cannot be read. Every manifest it does load is validated and fails
 // the query when it cannot be read.
 func selectiveLatestMetrics(ctx context.Context, factory lode.Factory[lode.RangeStore], dataset, runID, source string) (map[string]any, error) {
+	filter := Config{Dataset: dataset, RunID: runID, Source: source}
 	ds, store, ok, err := openReadStore(ctx, dataset, factory)
 	if err != nil {
 		return nil, WrapReadError(err, "datasets/"+dataset)
 	}
-	filter := Config{Dataset: dataset, RunID: runID, Source: source}
-	runs, err := endedRuns(ctx, store, filter)
-	if err != nil {
-		return nil, err
-	}
 	pick := latestPick{ended: map[string]bool{}}
-	if err := readEndMetrics(ctx, store, runs, pick.endRecord); err != nil {
+	if err := pick.endRecords(ctx, store, filter); err != nil {
 		return nil, err
 	}
 	if ok && (runID == "" || pick.record == nil) {
@@ -61,6 +57,16 @@ type latestPick struct {
 	record map[string]any
 	at     time.Time
 	ended  map[string]bool // runs whose end record holds metrics, by record directory
+}
+
+// endRecords offers the metrics of each end record of a started run that
+// filter matches.
+func (p *latestPick) endRecords(ctx context.Context, store lode.Store, filter Config) error {
+	runs, err := endedRuns(ctx, store, filter)
+	if err != nil {
+		return err
+	}
+	return readEndMetrics(ctx, store, runs, p.endRecord)
 }
 
 // endRecord offers a run's end record metrics. Of two at one instant, the
