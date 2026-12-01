@@ -540,11 +540,12 @@ call reports false, or a `Manifests` call yields `ErrIndexIncomplete`.
 
 #### Agreement with the current query
 
-The semantics, clock-step and unreadable-record checks of the current query
-take the check as a parameter. Each error in the semantics cases now names
-its cause: a malformed
-run record, a metrics time that does not parse, or an injected read failure.
-`TestSelectiveMetrics_Semantics` runs the prototype through them, so its
+The semantics and clock-step checks of the current query take a
+`resultCheck` as a parameter, and each error case in the semantics check
+names its cause: a malformed run record or a metrics time that does not
+parse. The unreadable-record check takes the query itself, injects a read
+failure, and checks its cause with `errors.Is`.
+`TestSelectiveMetrics_Semantics` runs the prototype through all three, so its
 expected results come from the current query's tests, not from the prototype.
 On every semantics and clock-step fixture, the check also requires the
 prototype's whole record to equal the current query's, field by field, or
@@ -574,10 +575,12 @@ and the one-hour boundary. Further tests cover what the rows cannot:
 - `TestSelectiveMetrics_ModernOnlyDiscovery` requires a modern-only history
   with event snapshots to list its partitions, find no metrics partition,
   load no manifest beyond the head, and answer by its end records.
-- `TestSelectiveMetrics_IncompleteIndexFallback` holds the prototype to the
-  semantics cases and to the current query's records on an unmigrated format 1.2.0
-  dataset, where `IndexComplete` reports false, and requires the complete
-  scan.
+- `TestSelectiveMetrics_IncompleteIndexFallback` builds the data of the
+  semantics case 'migrated index-complete: metrics records that no run record
+  represents' without migrating it, a format 1.2.0 dataset where
+  `IndexComplete` reports false. It asks that case's four queries, holds the
+  prototype to their results and to the current query's records, and
+  requires the complete scan.
 - `TestSelectiveMetrics_MissingPartitionCopy` removes the partition copy of
   the winning metrics snapshot of an unmigrated dataset and keeps its
   canonical manifest. A partition-filtered `Manifests` without

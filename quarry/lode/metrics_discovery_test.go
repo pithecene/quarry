@@ -618,9 +618,11 @@ func TestSelectiveMetrics_MissingPartitionCopy(t *testing.T) {
 	checkSelective(t, f.store, "", "a", "h1@"+ts(at(3)))
 }
 
-// TestSelectiveMetrics_IncompleteIndexFallback holds the prototype to the
-// semantics cases' results and to the current query's records on an unmigrated
-// dataset, where IndexComplete reports false and it keeps the complete scan.
+// TestSelectiveMetrics_IncompleteIndexFallback builds the data of the
+// semantics case "migrated index-complete: metrics records that no run record
+// represents" without migrating it, so IndexComplete reports false. It holds
+// the prototype to that case's four results and to the current query's
+// records, and requires the complete scan.
 func TestSelectiveMetrics_IncompleteIndexFallback(t *testing.T) {
 	t.Parallel()
 	f := newMetricsFixture(t)
