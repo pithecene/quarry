@@ -605,15 +605,15 @@ func TestQueryLatestMetricsCost(t *testing.T) {
 		r, l, u := int64(s.ended), int64(s.legacy), int64(s.unrelated)
 		switch q {
 		case "run=modern":
-			return want{1, 1, 0, 0, 0}
+			return want{1, 1, 0, 1, 0}
 		case "run=historical":
-			return want{1, 0, 1, l + u, 1}
+			return want{1, 0, 1, 1 + l + u + 1, 1}
 		case "source=modern":
-			return want{1, r, 1, l + u, 0}
+			return want{1, r, 1, 1 + l + u, 0}
 		case "source=historical":
-			return want{1, 0, 1, l + u, l}
+			return want{1, 0, 1, 1 + l + u + l, l}
 		default:
-			return want{1, r, 1, l + u, 0}
+			return want{1, r, 1, 1 + l + u, 0}
 		}
 	}
 	shapes := []costShape{

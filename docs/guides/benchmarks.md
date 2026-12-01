@@ -401,13 +401,16 @@ fixed calls that open the dataset:
 
 | Query | Run-record `List` | Run-record `Get` | Snapshot `List` | Manifest `Get` | Data `Get` |
 |---|---:|---:|---:|---:|---:|
-| `--run-id` of a run with an end record | 1 | 1 | 0 | 0 | 0 |
-| `--run-id` of a run with only a metrics record | 1 | 0 | 1 | S | 1 |
-| `--source` of runs with end records | 1 | R | 1 | S | 0 |
-| `--source` of metrics records only | 1 | 0 | 1 | S | L |
-| unscoped | 1 | R | 1 | S | 0 |
+| `--run-id` of a run with an end record | 1 | 1 | 0 | 1 | 0 |
+| `--run-id` of a run with only a metrics record | 1 | 0 | 1 | S + 2 | 1 |
+| `--source` of runs with end records | 1 | R | 1 | S + 1 | 0 |
+| `--source` of metrics records only | 1 | 0 | 1 | S + 1 + L | L |
+| unscoped | 1 | R | 1 | S + 1 | 0 |
 
-In these fixtures every end is more than a clock step after every metrics
+Opening the dataset loads the head manifest once, and each data read loads
+its snapshot's manifest again through `ds.Read`, so a metrics record that is
+read costs a second manifest `Get` beside its data `Get`. In these fixtures
+every end is more than a clock step after every metrics
 record's commit, as after a migration, so no unscoped query reads metrics
 data. The run-record listing returns 2R keys, plus 2 for each started run.
 
