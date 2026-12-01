@@ -241,6 +241,16 @@ func (f *metricsFixture) events(c *LodeClient, first, n, size int) {
 	}
 }
 
+// putRecord writes rec as the run's record name, as JSON.
+func (f *metricsFixture) putRecord(run Config, name string, rec any) {
+	f.tb.Helper()
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		f.tb.Fatal(err)
+	}
+	f.put(RunRecordDir(run)+name, string(raw))
+}
+
 func (f *metricsFixture) put(key, body string) {
 	f.tb.Helper()
 	if err := f.store.Put(f.tb.Context(), key, strings.NewReader(body)); err != nil {
@@ -386,17 +396,19 @@ func TestQueryLatestMetrics_Semantics(t *testing.T) {
 			// CONTRACT_RUN.md §End Record: metrics_persisted holds when the metrics
 			// are in a metrics record and the end record holds none.
 			name: "a backfilled end record without metrics leaves its run's metrics record eligible",
+			// The pair is the one CONTRACT_RUN.md §Backfilled Run Records allows:
+			// both records backfilled, the end naming the run's one terminal event.
 			build: func(f *metricsFixture) {
-				f.started("a", "r1")
 				f.legacy("a", "r1", at(1), "")
-				end, err := json.Marshal(EndRecord{
+				run := Config{Dataset: "quarry", Source: "a", Category: "cat", Day: fixtureDay, RunID: "r1"}
+				start := NewStartRecord(run, &types.RunMeta{RunID: "r1", Attempt: 1}, at(0))
+				start.Backfilled = true
+				f.putRecord(run, StartRecordName, start)
+				terminal := string(types.EventTypeRunComplete)
+				f.putRecord(run, EndRecordName, EndRecord{
 					RecordKind: RecordKindRunEnd, SchemaVersion: RunRecordSchemaVersion, RunID: "r1",
-					EndedAt: formatRecordTime(at(4)), MetricsPersisted: true, Backfilled: true,
+					EndedAt: formatRecordTime(at(4)), Terminal: &terminal, MetricsPersisted: true, Backfilled: true,
 				})
-				if err != nil {
-					f.tb.Fatal(err)
-				}
-				f.put(RunRecordDir(Config{Dataset: "quarry", Source: "a", Category: "cat", Day: fixtureDay, RunID: "r1"})+EndRecordName, string(end))
 			},
 			queries: []query{{"", "", "r1@" + ts(at(1))}, {"r1", "", "r1@" + ts(at(1))}},
 		},
