@@ -176,6 +176,152 @@ manifest key, comes from how Lode discovers committed snapshots, and Quarry
 cannot remove it. A change that raises the wall time or the store calls of
 the same command on a dataset of this size is a regression.
 
+## Prune Request Budget on Index-Complete Datasets
+
+The tests in [`quarry/retention/budget_test.go`](../../quarry/retention/budget_test.go)
+measure the store calls of a prune dry run, phase by phase, on runs that the
+real write path writes into an in-memory store, with Lode v0.19.0. Each run
+writes one event, so one snapshot, and one sidecar file. Two workloads differ
+in their artifact Volumes: in the eligible-run fixture every run writes one
+Volume; in the located-run fixture, which the sweep test also uses, only the
+target run writes one, and the unrelated runs and the run that holds the
+head write none. Each dataset takes three forms:
+
+- **modern**: index-complete, as the current writer leaves it.
+- **migrated**: rewritten as a format 1.2.0 writer left it, with a
+  partition manifest copy in place of each reference, then upgraded by
+  `maintain.MigrateIndexFirst`, which keeps every copy.
+- **unmigrated**: the same legacy form left as it is, as a control for the
+  fallback path.
+
+A test-only meter wraps the store and attributes each call to the prune
+function on its stack. Lode loads prefetched manifests on goroutines of its
+own; such a call takes the phase of the last call that the prune itself made,
+and the tables report those calls as inherited. The figures are logical calls
+at the store interface. Transport attempts do not apply to the memory store,
+which makes none, so this measures neither retries nor actual
+`ListObjectsV2` requests; a page is simulated as 1,000 listed keys. Neither
+S3 nor the consumer's dataset was measured, and `task test:s3` was not run.
+
+The tests hold the dry runs to zero `Put`, `Delete`, and `CompareAndSwap`
+calls and to unchanged stored bytes, and every form to the same decision for
+each run.
+
+Store calls of a dry run on the modern and the migrated forms of this
+fixture, in which each due run has one snapshot and one Volume:
+
+| Phase | Each prune | Each examined run | Each due run |
+|---|---|---|---|
+| Opening the dataset | 2 `Get` | | |
+| Listing run keys | 1 `List` of every run record under the selector | | |
+| Reading run records | | 2 `Get` (start and end record) | |
+| Expiry preview | | | 1 `List` of the run's partition, 4 `Get`, 1 `Exists` |
+| Inventory | | | 1 `List` of the run's partition, 2 `Get`, 1 `Exists` |
+| Listing the run's Volumes | | | 1 `List` |
+| Previewing each Volume's removal | | | 1 `List` and 3 `Get` per Volume |
+| Commit index entries | | | 1 `List` |
+| Sidecar files | | | 1 `List`, 1 `Get` |
+
+`TestPruneRequestBudget_EligibleRuns` holds every phase to exactly these
+calls for 2, 4, and 8 due runs of 16 stored runs, which differ only in age.
+For this fixture a whole-policy dry run of R runs, E of them due, therefore
+takes 3 + 2R + 18E calls and a listing of 2R run-record keys. A due run with
+no Volume still lists its Volume directory, and each further Volume adds 4
+calls. Every call in these dry runs was made in turn, with a peak of 1
+concurrent call. A run with several snapshots can load their manifests
+concurrently through Lode's prefetch, which this fixture does not exercise.
+
+A due unterminated run reads its Volume heads twice: once to date its last
+write, and again after it previews the Volumes' removal (CONTRACT_LODE.md
+§Selection). With one Volume each read is 1 `List` and 1 `Get`
+(`TestPruneRequestBudget_UnterminatedRunReadsVolumeHeads`).
+
+`TestPruneRequestBudget_FixedRunAcrossDatasetSizes` dry-runs one located run
+beside 4 and then 16 unrelated runs under other selectors. On the modern and
+the migrated forms, every phase makes the same calls and lists the same keys
+at both sizes. Every listing stays within three places: the run records
+under the run's selector, the run's partition, and the run's artifact
+directory. The snapshot inventory is local to the run. Run-key discovery is
+not: `pruner.keys` lists every run record under the selector, which names
+the source, category, and day but not the run, so runs that share them add
+keys even when one run is requested.
+
+The unmigrated control lists the dataset in its inventory. `Inventory.first`
+lists `datasets/quarry/` once and loads every manifest; then, for each later
+due run, `Inventory.refresh` (`quarry/lode/inventory.go`) lists
+`datasets/quarry/segments/` again and loads only the snapshots it does not
+hold. The test requires exactly that: one listing of the dataset and E − 1
+listings of the canonical manifest keys.
+
+The sweep, when a prune requests it, lists `datasets/quarry/`,
+`datasets/quarry/expired/`, and `artifacts/quarry/`, each once per prune
+(`TestPruneRequestBudget_Sweep`). A dry run canceled after 40 calls returned
+the context's error, made no mutating call, and reported the 3 runs examined,
+the 3 due, and the 2 completed by then
+(`TestPruneRequestBudget_CanceledRunKeepsCounts`).
+
+On an index-complete dataset the dominant cost in these fixtures is the
+serial per-run work: two record reads for every run examined, whether due or
+not, and 18 calls for each due run. Which term dominates a real dataset
+depends on its runs, snapshots, and Volumes, which these fixtures do not
+measure for the consumer's dataset.
+
+One candidate for a later change: read the run records of examined runs, a
+bounded number at a time, ahead of the serial loop. A record read ahead can
+be stale by the time the loop reaches its run, because writes may continue
+during a prune (CONTRACT_LODE.md §Concurrency). For example, a run can
+succeed with an `ended_at` at or before the prune's fixed `Now` and persist
+its end record only between the read ahead and the loop; with a
+succeeded-only policy of age zero, the current loop selects that run, while
+the read ahead saw it as unterminated. Lode's `Put` is create-only, so a
+run's start and end records do not change once written
+(`quarry/lode/run_records.go`). A run whose end record the read ahead found
+therefore keeps the age it measured at the fixed `Now`, and only such a run
+may be ruled out on its read ahead. Every other run, including each one whose
+end record was missing and each one that the read ahead finds due, is read
+again with `FindRun` before its decision, as the loop reads it now.
+Create-only writes prevent a change but not a deletion: another prune with a
+shorter age can remove a run's records before the loop reaches it
+(CONTRACT_LODE.md §Order of Operations). Today's loop skips such a run
+without counting it as examined, so a ruled-out run must still be confirmed
+present, by an `Exists` of its start record, before the report counts it,
+unless the change states that no other prune runs concurrently. The read
+ahead reduces calls made in turn, not calls in total: its reads are added to
+the ones the loop still makes. A record read is one `Get`, and `FindRun`
+reads the end record only when the start record exists
+(`quarry/reader/runs.go`). For a run whose records stay present, today's loop
+makes 2 serial `Get`; with the read ahead, a ruled-out run makes 1 serial
+`Exists` and 3 calls in total, and a run read again makes 2 serial `Get` and
+4 calls in total. The change would trade
+added requests for less serial latency, and its review would weigh both. The
+decisions, the key order of the
+report, and every destructive step stay serial and unchanged: the expiry
+preview, the inventory re-read after it, the Volume dry runs, and the head
+and late-commit checks. A change of that kind needs its own authorization
+and the same tests before and after.
+
+`BenchmarkPruneDryRun` dry-runs a whole-policy prune of 200 runs, 20 of them
+due, on each form, and reports each phase's calls and listed keys. The counts
+do not depend on the machine; they were measured with
+`go test -run '^$' -bench BenchmarkPruneDryRun -benchtime=5x ./retention`:
+
+| Phase | Modern calls | Modern keys | Migrated calls | Migrated keys | Unmigrated calls | Unmigrated keys |
+|---|---:|---:|---:|---:|---:|---:|
+| Opening the dataset | 2 | 0 | 2 | 0 | 3 | 0 |
+| Listing run keys | 1 | 400 | 1 | 400 | 1 | 400 |
+| Reading run records | 400 | 0 | 400 | 0 | 400 | 0 |
+| Expiry preview | 120 | 80 | 120 | 100 | 120 | 80 |
+| Inventory | 80 | 80 | 80 | 100 | 263 | 5,277 |
+| Artifact Volume preview | 100 | 120 | 100 | 120 | 100 | 120 |
+| Commit index entries | 20 | 0 | 20 | 0 | 20 | 0 |
+| Sidecar files | 40 | 40 | 40 | 40 | 40 | 40 |
+| **Total** | **763** | | **763** | | **947** | |
+
+The modern and migrated totals equal 3 + 2R + 18E for R = 200 and E = 20.
+The migrated form lists one more key for each due run's partition, in the
+expiry preview and the inventory alike, because migration keeps the legacy
+manifest copy beside the reference.
+
 ## Dataset Compression Under `strict`
 
 `BenchmarkLodeClient_WriteEvents_Compression` in `quarry/lode` measures one
