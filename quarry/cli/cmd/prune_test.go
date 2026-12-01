@@ -2,8 +2,11 @@ package cmd
 
 import (
 	"encoding/json"
+	"errors"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/pithecene/quarry/internal/testutil"
 	"github.com/pithecene/quarry/retention"
@@ -108,6 +111,89 @@ func TestPrune_InvalidOptionsGiveThePlainReason(t *testing.T) {
 			}
 			if out != "" {
 				t.Errorf("printed a report for refused options: %s", out)
+			}
+		})
+	}
+}
+
+// --progress writes to stderr only: stdout is byte for byte the same in each
+// output format, and no progress line names a run or the storage path.
+func TestPrune_ProgressGoesToStderr(t *testing.T) {
+	testutil.Serial(t, "runCLI swaps the process-wide os.Stdout and os.Stderr")
+	root := t.TempDir()
+	writeFSRun(t, root, "run-a")
+	writeFSRun(t, root, "run-b")
+	base := []string{"prune", "--storage-backend", "fs", "--storage-path", root, "--succeeded-days", "0", "--dry-run"}
+
+	for _, format := range []string{"json", "yaml"} {
+		args := append(slices.Clone(base), "--format", format)
+		var plain, observed string
+		var plainErr, observedErr error
+		quiet := captureStderr(t, func() { plain, plainErr = runCLI(t, args...) })
+		logged := captureStderr(t, func() { observed, observedErr = runCLI(t, append(args, "--progress")...) })
+		if plainErr != nil || observedErr != nil {
+			t.Fatalf("%s: prune errors: without progress %v, with progress %v", format, plainErr, observedErr)
+		}
+		if plain == "" || plain != observed {
+			t.Fatalf("%s: stdout with --progress differs:\nwithout %q\nwith    %q", format, plain, observed)
+		}
+		if strings.Contains(quiet, "prune:") {
+			t.Fatalf("%s: stderr without --progress holds progress: %q", format, quiet)
+		}
+		for _, want := range []string{
+			"prune: discovery started: examined 0 of ? runs",
+			"prune: runs progress: examined 1 of 2 runs",
+			"prune: runs finished: examined 2 of 2 runs, 0 not due, would prune 1, kept 1, 0 missing when read, 0 orphaned end records",
+			"prune: end-records completed: examined 2 of 2 runs",
+		} {
+			if !strings.Contains(logged, want) {
+				t.Errorf("%s: stderr lacks %q:\n%s", format, want, logged)
+			}
+		}
+		if strings.Contains(logged, "run-a") || strings.Contains(logged, "run-b") || strings.Contains(logged, root) {
+			t.Errorf("%s: progress names a run or the storage path:\n%s", format, logged)
+		}
+	}
+}
+
+func TestPruneProgressLine_SaysWouldPruneOnlyInADryRun(t *testing.T) {
+	t.Parallel()
+	p := retention.Progress{Kind: retention.ProgressRuns, Phase: retention.PhaseRuns, Candidates: retention.UnknownCandidates, Pruned: 2}
+	if line := pruneProgressLine(p); !strings.Contains(line, "pruned 2") || !strings.Contains(line, "of ? runs") {
+		t.Fatalf("real prune line = %q", line)
+	}
+	p.DryRun = true
+	if line := pruneProgressLine(p); !strings.Contains(line, "would prune 2") {
+		t.Fatalf("dry-run line = %q", line)
+	}
+	p.Kind, p.Status, p.Err = retention.ProgressFinished, retention.StatusFailed, errors.New("secret endpoint https://key@host")
+	if line := pruneProgressLine(p); !strings.Contains(line, "prune: runs failed: ") || strings.Contains(line, "secret") {
+		t.Fatalf("failed line = %q", line)
+	}
+}
+
+// Every line names the phase and the event and ends with the counts and the
+// elapsed time.
+func TestPruneProgressLine_HoldsEveryField(t *testing.T) {
+	t.Parallel()
+	base := retention.Progress{Phase: retention.PhaseRuns, DryRun: true, Candidates: 9, Examined: 5, Scanned: 3, Missing: 2, NotDue: 1, Pruned: 1, Kept: 1, OrphanEndRecords: 4, Elapsed: 1500 * time.Millisecond}
+	counts := "examined 5 of 9 runs, 1 not due, would prune 1, kept 1, 2 missing when read, 4 orphaned end records (1.5s)"
+	cases := []struct {
+		kind   retention.ProgressKind
+		status retention.Status
+		want   string
+	}{
+		{retention.ProgressPhaseStarted, "", "prune: runs started: " + counts},
+		{retention.ProgressRuns, "", "prune: runs progress: " + counts},
+		{retention.ProgressPhaseFinished, "", "prune: runs finished: " + counts},
+		{retention.ProgressFinished, retention.StatusCanceled, "prune: runs canceled: " + counts},
+	}
+	for _, tc := range cases {
+		t.Run(string(tc.kind), func(t *testing.T) {
+			p := base
+			p.Kind, p.Status = tc.kind, tc.status
+			if got := pruneProgressLine(p); got != tc.want {
+				t.Errorf("line = %q, want %q", got, tc.want)
 			}
 		})
 	}
