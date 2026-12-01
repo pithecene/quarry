@@ -484,12 +484,15 @@ writer appended an unindexed head in the meantime. On that error, or when
 The request budget has separate terms. Without a prefix, `ListPartitions`
 lists the whole `datasets/<id>/` prefix: canonical manifests, references,
 data objects, legacy manifest copies, and run records. With a prefix, it
-lists that source's partition keys alone. Pages follow ⌈K / 1,000⌉ for the K
-keys of the chosen prefix. For example, 600 single-partition snapshots and
-200 ended runs list at least 2,200 keys unscoped, three pages. With a prefix,
+lists that source's partition keys alone. A listing takes at least max(1, ⌈K / 1,000⌉)
+requests for the K keys of the chosen prefix, one even when the prefix is
+empty. For example, 600 single-partition snapshots and 200 ended runs list at
+least 2,200 keys unscoped, at least three pages; sidecar files add more. With a prefix,
 `ListPartitions` also makes `Exists` calls that confirm a live reference for
-each listed partition. A source with 1,000 event partitions and no metrics
-partitions thus costs 1,000 `Exists` calls and no `Manifests` call. Each
+each listed partition, newest reference first. A source with 1,000 event
+partitions and no metrics partitions costs 1,000 `Exists` calls when the first
+reference in each is live, more when orphan references come first, and no
+`Manifests` call. Each
 `Manifests` call adds its own liveness and completeness checks, one listing
 of its partition, and one manifest `Get` per snapshot there. The proposal
 pays only where these terms stay below S manifest `Get` calls.
