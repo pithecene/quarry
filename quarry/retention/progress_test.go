@@ -501,7 +501,6 @@ func TestProgress_StrideRoundsUpWithoutOverflow(t *testing.T) {
 	}
 }
 
-
 // A panic inside the prune propagates, and no ProgressFinished announces an
 // outcome the prune never returned.
 func TestPrune_PanicReportsNoFinish(t *testing.T) {
