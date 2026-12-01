@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"slices"
 	"strings"
 	"testing"
@@ -35,59 +36,87 @@ func selectiveLatestMetrics(ctx context.Context, factory lode.Factory[lode.Range
 	if err != nil {
 		return nil, err
 	}
-	var latest map[string]any
-	var latestAt time.Time
-	reading := true // the end records
-	consider := func(record map[string]any) error {
-		at, err := time.Parse(time.RFC3339Nano, toString(record["ts"]))
-		if err != nil {
-			return fmt.Errorf("metrics of run %v: %w", record["run_id"], err)
-		}
-		if latest == nil || at.After(latestAt) || at.Equal(latestAt) && reading && toString(record["run_id"]) > toString(latest["run_id"]) {
-			latest, latestAt = record, at
-		}
-		return nil
-	}
-	ended := make(map[string]bool) // by record directory
-	err = readEndMetrics(ctx, store, runs, func(run Config, record map[string]any) error {
-		ended[RunRecordDir(run)] = true
-		return consider(record)
-	})
-	if err != nil {
+	pick := latestPick{ended: map[string]bool{}}
+	if err := readEndMetrics(ctx, store, runs, pick.endRecord); err != nil {
 		return nil, err
 	}
-	reading = false
-	if ok && (runID == "" || latest == nil) {
+	if ok && (runID == "" || pick.record == nil) {
 		snapshots, err := metricsCandidates(ctx, ds, filter)
 		if err != nil {
 			return nil, err
 		}
-		for _, snap := range slices.Backward(snapshots) {
-			if latest != nil && snap.CreatedAt.Add(clockStep).Before(latestAt) {
+		if err := pick.metricsRecords(ctx, ds, slices.Backward(snapshots), filter); err != nil {
+			return nil, err
+		}
+	}
+	if pick.record == nil {
+		return nil, ErrNoMetricsFound
+	}
+	return pick.record, nil
+}
+
+// latestPick keeps the latest metrics as QueryLatestMetrics selects them:
+// first from end records, then from metrics records of runs without one.
+type latestPick struct {
+	record map[string]any
+	at     time.Time
+	ended  map[string]bool // runs whose end record holds metrics, by record directory
+}
+
+// endRecord offers a run's end record metrics. Of two at one instant, the
+// greater run ID is kept.
+func (p *latestPick) endRecord(run Config, record map[string]any) error {
+	p.ended[RunRecordDir(run)] = true
+	at, err := metricsTime(record)
+	if err != nil {
+		return err
+	}
+	if p.record == nil || at.After(p.at) || at.Equal(p.at) && toString(record["run_id"]) > toString(p.record["run_id"]) {
+		p.record, p.at = record, at
+	}
+	return nil
+}
+
+// metricsRecords offers the matching metrics records of snapshots, latest
+// first, skipping a snapshot committed more than a clock step before the
+// latest kept. A metrics record displaces nothing of its own instant.
+func (p *latestPick) metricsRecords(ctx context.Context, ds *lode.RecordView[lode.D], snapshots iter.Seq2[int, *lode.Snapshot], filter Config) error {
+	for _, snap := range snapshots {
+		if p.record != nil && snap.CreatedAt.Add(clockStep).Before(p.at) {
+			continue
+		}
+		records, err := ds.Read(ctx, snap.ID)
+		if err != nil {
+			return WrapReadError(err, "quarry/snapshot/"+string(snap.ID))
+		}
+		for _, record := range records {
+			if !matchesMetricsRecord(record, filter) || p.ended[RunRecordDir(recordRun(filter.Dataset, record))] {
 				continue
 			}
-			data, err := ds.Read(ctx, snap.ID)
+			at, err := metricsTime(record)
 			if err != nil {
-				return nil, WrapReadError(err, fmt.Sprintf("quarry/snapshot/%s", snap.ID))
+				return fmt.Errorf("quarry/snapshot/%s: %w", snap.ID, err)
 			}
-			for _, record := range data {
-				run := Config{
-					Dataset: dataset, Source: toString(record["source"]), Category: toString(record["category"]),
-					Day: toString(record["day"]), RunID: toString(record["run_id"]),
-				}
-				if !matchesMetricsRecord(record, filter) || ended[RunRecordDir(run)] {
-					continue
-				}
-				if err := consider(record); err != nil {
-					return nil, fmt.Errorf("quarry/snapshot/%s: %w", snap.ID, err)
-				}
+			if p.record == nil || at.After(p.at) {
+				p.record, p.at = record, at
 			}
 		}
 	}
-	if latest == nil {
-		return nil, ErrNoMetricsFound
+	return nil
+}
+
+func metricsTime(record map[string]any) (time.Time, error) {
+	at, err := time.Parse(time.RFC3339Nano, toString(record["ts"]))
+	if err != nil {
+		return at, fmt.Errorf("metrics of run %v: %w", record["run_id"], err)
 	}
-	return latest, nil
+	return at, nil
+}
+
+// recordRun names the run a metrics record's fields name.
+func recordRun(dataset string, record lode.D) Config {
+	field := func(k string) string { return toString(record[k]) }
+	return Config{Dataset: dataset, Source: field("source"), Category: field("category"), Day: field("day"), RunID: field("run_id")}
 }
 
 // metricsCandidates returns the snapshots with metrics records that can
