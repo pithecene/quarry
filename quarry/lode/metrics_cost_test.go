@@ -58,6 +58,7 @@ func keyClass(key string) string {
 // store interface, by operation and key class. Pages are simulated.
 type metricsCost struct {
 	Calls     map[string]int64 // "<op> <class>"
+	Listed    map[string]int64 // keys that List returned, by class of prefix
 	Keys      int64            // keys that List returned
 	Pages     int64            // simulated: ⌈keys / 1,000⌉, at least 1 per List
 	ReadBytes int64
@@ -75,8 +76,12 @@ type metricsMeter struct {
 	cost metricsCost
 }
 
+func newMetricsCost() metricsCost {
+	return metricsCost{Calls: map[string]int64{}, Listed: map[string]int64{}}
+}
+
 func newMetricsMeter(inner lode.RangeStore) *metricsMeter {
-	return &metricsMeter{RangeStore: inner, cost: metricsCost{Calls: map[string]int64{}}}
+	return &metricsMeter{RangeStore: inner, cost: newMetricsCost()}
 }
 
 func (m *metricsMeter) count(op, key string, keys, read int64) {
@@ -86,6 +91,7 @@ func (m *metricsMeter) count(op, key string, keys, read int64) {
 	m.cost.Keys += keys
 	m.cost.ReadBytes += read
 	if op == "List" {
+		m.cost.Listed[keyClass(key)] += keys
 		m.cost.Pages += 1 + max(keys-1, 0)/metricsPageSize
 	}
 }
@@ -95,7 +101,7 @@ func (m *metricsMeter) take() metricsCost {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	c := m.cost
-	m.cost = metricsCost{Calls: map[string]int64{}}
+	m.cost = newMetricsCost()
 	return c
 }
 
@@ -289,8 +295,14 @@ func (f *metricsFixture) migrate() {
 	if _, err := maintain.MigrateIndexFirst(ctx, lode.Use[lode.Store](f.store), "quarry"); err != nil {
 		f.tb.Fatalf("MigrateIndexFirst: %v", err)
 	}
-	if ok, err := f.store.Exists(ctx, "datasets/quarry/index-complete.json"); err != nil || !ok {
-		f.tb.Fatalf("migrated dataset has no index-complete marker: %v", err)
+	// Lode's API, not the marker's presence, decides completeness: an older
+	// writer can append an unindexed head while the marker stays.
+	ds, _, _, err := openReadStore(ctx, "quarry", lode.Use(f.store))
+	if err != nil {
+		f.tb.Fatal(err)
+	}
+	if complete, err := ds.IndexComplete(ctx); err != nil || !complete {
+		f.tb.Fatalf("migrated dataset: IndexComplete = %v, %v; want true", complete, err)
 	}
 }
 
@@ -327,7 +339,8 @@ func ts(t time.Time) string { return t.UTC().Format(time.RFC3339Nano) }
 
 // TestQueryLatestMetrics_Semantics holds the query to results stated from its
 // contract (CONTRACT_CLI.md §stats metrics), not from its code: the run that
-// ended last, by an end record's ended_at or a metrics record's ts.
+// ended last, by an end record's ended_at or a metrics record's ts. The
+// contract names no winner of a tie; the ties row holds current behavior.
 func TestQueryLatestMetrics_Semantics(t *testing.T) {
 	t.Parallel()
 	type query struct{ runID, source, want string }
@@ -370,10 +383,20 @@ func TestQueryLatestMetrics_Semantics(t *testing.T) {
 			queries: []query{{"", "", "r2@" + ts(at(2))}, {"r1", "", "r1@" + ts(at(1))}},
 		},
 		{
-			name: "an end record without metrics leaves its run's metrics record eligible",
+			// CONTRACT_RUN.md §End Record: metrics_persisted holds when the metrics
+			// are in a metrics record and the end record holds none.
+			name: "a backfilled end record without metrics leaves its run's metrics record eligible",
 			build: func(f *metricsFixture) {
-				f.ended("a", "r1", at(4), false)
+				f.started("a", "r1")
 				f.legacy("a", "r1", at(1), "")
+				end, err := json.Marshal(EndRecord{
+					RecordKind: RecordKindRunEnd, SchemaVersion: RunRecordSchemaVersion, RunID: "r1",
+					EndedAt: formatRecordTime(at(4)), MetricsPersisted: true, Backfilled: true,
+				})
+				if err != nil {
+					f.tb.Fatal(err)
+				}
+				f.put(RunRecordDir(Config{Dataset: "quarry", Source: "a", Category: "cat", Day: fixtureDay, RunID: "r1"})+EndRecordName, string(end))
 			},
 			queries: []query{{"", "", "r1@" + ts(at(1))}, {"r1", "", "r1@" + ts(at(1))}},
 		},
@@ -391,7 +414,7 @@ func TestQueryLatestMetrics_Semantics(t *testing.T) {
 			},
 		},
 		{
-			name: "ties: the greater run ID, then an end record, then the later snapshot",
+			name: "ties, current behavior: the greater run ID, then an end record, then the later snapshot",
 			build: func(f *metricsFixture) {
 				f.ended("ends", "r2", at(2), true)
 				f.ended("ends", "r1", at(2), true)
@@ -495,8 +518,9 @@ func TestQueryLatestMetrics_ClockStep(t *testing.T) {
 		after time.Duration // of the end after the record's commit
 		read  bool
 	}{
-		{"one step after the commit", clockStep, true},
-		{"just over one step after the commit", clockStep + time.Nanosecond, false},
+		// The contract's hour, not clockStep, so that the test holds the code to it.
+		{"one hour after the commit", time.Hour, true},
+		{"just over one hour after the commit", time.Hour + time.Nanosecond, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newMetricsFixture(t)
@@ -522,8 +546,15 @@ func TestQueryLatestMetrics_UnreadableRecordFails(t *testing.T) {
 	f := newMetricsFixture(t)
 	f.ended("a", "r1", at(1), true)
 	f.ended("a", "r2", at(2), true)
-	f.legacy("b", "h1", at(0.5), "")
+	h1 := f.legacy("b", "h1", at(0.5), "")
+	// A healthy head after h1 opens the dataset, so a failure of h1's manifest
+	// can come only from enumerating the snapshots.
+	f.events(f.started("c", "c1"), 1, 1, 16)
+	if got := latestOf(t, f.store, "", "b"); got != "h1@"+ts(at(0.5)) {
+		t.Fatalf("without a failure: latest = %s", got)
+	}
 	r1End := RunRecordDir(Config{Dataset: "quarry", Source: "a", Category: "cat", Day: fixtureDay, RunID: "r1"}) + EndRecordName
+	h1Segment := "/segments/" + string(h1.ID) + "/"
 	for _, tc := range []struct {
 		name          string
 		fail          func(key string) bool
@@ -532,7 +563,9 @@ func TestQueryLatestMetrics_UnreadableRecordFails(t *testing.T) {
 		{"an earlier run's end record", func(k string) bool { return k == r1End }, "", ""},
 		{"a named run's end record", func(k string) bool { return k == r1End }, "r1", ""},
 		{"a metrics record's data object", func(k string) bool { return keyClass(k) == classData }, "", "b"},
-		{"a snapshot manifest", func(k string) bool { return keyClass(k) == classManifest }, "", "b"},
+		{"an older metrics snapshot's manifest", func(k string) bool {
+			return keyClass(k) == classManifest && strings.Contains(k, h1Segment)
+		}, "", "b"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := newMetricsMeter(f.store)
@@ -554,8 +587,9 @@ type costShape struct {
 	eventSize int // bytes of payload of each event
 }
 
-// writeCostDataset writes shape. Metrics records commit at the wall clock,
-// and every end is more than a clock step later, as after a migration.
+// writeCostDataset writes shape into a fresh, index-complete dataset; it does
+// not migrate one. Metrics records commit at the wall clock, and every end is
+// placed more than a clock step later, so no unscoped query reads their data.
 func writeCostDataset(tb testing.TB, shape costShape) *metricsFixture {
 	tb.Helper()
 	f := newMetricsFixture(tb)
@@ -600,20 +634,23 @@ func measureQuery(tb testing.TB, f *metricsFixture, runID, source string) metric
 // size apart. S = L + U is the snapshots in the dataset.
 func TestQueryLatestMetricsCost(t *testing.T) {
 	t.Parallel()
-	type want struct{ runList, runGet, manifestList, manifestGet, dataGet int64 }
+	type want struct{ runList, runKeys, runGet, manifestList, manifestGet, dataGet int64 }
 	formula := func(q string, s costShape) want {
 		r, l, u := int64(s.ended), int64(s.legacy), int64(s.unrelated)
+		// An ended run lists a start and an end record; the started run of
+		// source "u" lists its start record alone.
+		keys := 2*r + min(u, 1)
 		switch q {
 		case "run=modern":
-			return want{1, 1, 0, 1, 0}
+			return want{1, keys, 1, 0, 1, 0}
 		case "run=historical":
-			return want{1, 0, 1, 1 + l + u + 1, 1}
+			return want{1, keys, 0, 1, 1 + l + u + 1, 1}
 		case "source=modern":
-			return want{1, r, 1, 1 + l + u, 0}
+			return want{1, 2 * r, r, 1, 1 + l + u, 0}
 		case "source=historical":
-			return want{1, 0, 1, 1 + l + u + l, l}
+			return want{1, 0, 0, 1, 1 + l + u + l, l}
 		default:
-			return want{1, r, 1, 1 + l + u, 0}
+			return want{1, keys, r, 1, 1 + l + u, 0}
 		}
 	}
 	shapes := []costShape{
@@ -627,7 +664,10 @@ func TestQueryLatestMetricsCost(t *testing.T) {
 		f := writeCostDataset(t, s)
 		for _, q := range costQueries {
 			c := measureQuery(t, f, q.runID, q.source)
-			got := want{c.get("List", classRunRecord), c.get("Get", classRunRecord), c.get("List", classManifest), c.get("Get", classManifest), c.get("Get", classData)}
+			got := want{
+				c.get("List", classRunRecord), c.Listed[classRunRecord], c.get("Get", classRunRecord),
+				c.get("List", classManifest), c.get("Get", classManifest), c.get("Get", classData),
+			}
 			if w := formula(q.name, s); got != w {
 				t.Errorf("%+v %s: calls %+v, want %+v (all calls %v)", s, q.name, got, w, c.Calls)
 			}
@@ -664,6 +704,7 @@ func BenchmarkQueryLatestMetricsRequests(b *testing.B) {
 					c = measureQuery(b, f, q.runID, q.source)
 				}
 				b.ReportMetric(float64(c.get("List", classRunRecord)), "run-lists/op")
+				b.ReportMetric(float64(c.Listed[classRunRecord]), "run-keys-listed/op")
 				b.ReportMetric(float64(c.get("Get", classRunRecord)), "run-gets/op")
 				b.ReportMetric(float64(c.get("List", classManifest)), "snapshot-lists/op")
 				b.ReportMetric(float64(c.get("Get", classManifest)), "manifest-gets/op")
