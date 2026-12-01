@@ -520,12 +520,14 @@ codec, the dataset's compressor and checksum, and Lode's default path names.
     expiry or sweep job built on an older Lode, expires or sweeps a dataset
     whose partition references and index marker it does not know. No release
     supports that combination.
-- Before Lode's `maintain.MigrateIndexFirst` migrates a dataset in place,
-  every older process that can mutate the dataset MUST be stopped and kept
-  from it: Quarry writers, `quarry prune`, and every expiry or sweep job
-  built on an older Lode. Where that cannot be guaranteed, the old dataset
-  stays untouched, and upgraded clients cut over to a new dataset that the
-  older processes cannot reach. A run record that names an older Quarry
+- Every older process that can mutate the dataset MUST be stopped and kept
+  from it before the earlier of two events: the first format 1.3.0 snapshot
+  commit, which an upgraded writer makes on its first write even before any
+  migration, and the start of Lode's `maintain.MigrateIndexFirst` in place.
+  Those processes are Quarry writers, `quarry prune`, and every expiry or
+  sweep job built on an older Lode. Where that cannot be guaranteed, the old
+  dataset stays untouched, and upgraded clients cut over to a new dataset
+  that the older processes cannot reach. A run record that names an older Quarry
   version does not show that no older process is still running.
 - `maintain.MigrateIndexFirst(ctx, factory, id, maintain.WithDryRun())`
   previews the migration and writes nothing. After the migration,
