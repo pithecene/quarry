@@ -635,8 +635,9 @@ var discoveryLayouts = []struct {
 
 // TestSelectiveMetricsCost compares both queries on the same fixtures. Their
 // results agree; on fresh datasets the prototype's manifest Gets stay the
-// same as unrelated history grows; on unmigrated datasets the fallback makes
-// the current query's calls plus its two completeness checks.
+// same as unrelated history grows, and each call class differs from the
+// current query's by checkIndexedCost's formula; on unmigrated datasets the
+// fallback makes the current query's calls plus its IndexComplete.
 func TestSelectiveMetricsCost(t *testing.T) {
 	t.Parallel()
 	fresh := map[costShape]map[string]discoveryCost{}
@@ -651,9 +652,15 @@ func TestSelectiveMetricsCost(t *testing.T) {
 				checkSelective(t, f.store, q.runID, q.source, latestOf(t, QueryLatestMetrics, f.store, q.runID, q.source))
 				current := toDiscoveryCost(measureQuery(t, QueryLatestMetrics, f, q.runID, q.source))
 				selective := toDiscoveryCost(measureQuery(t, selectiveLatestMetrics, f, q.runID, q.source))
-				if layout.name == "fresh" {
+				switch {
+				case q.runID == "m0000": // the end record answers; nothing is discovered
+					if selective != current {
+						t.Errorf("%s %+v %s: selective %+v, current %+v", layout.name, s, q.name, selective, current)
+					}
+				case layout.name == "fresh":
 					fresh[s][q.name] = selective
-				} else if q.runID != "m0000" {
+					checkIndexedCost(t, s, q.name, current, selective)
+				default:
 					checkFallbackCost(t, s, q.name, current, selective)
 				}
 				t.Logf("%s R=%d L=%d U=%d I=%d %s:\n  current   %+v requests=%d\n  selective %+v requests=%d",
@@ -669,13 +676,48 @@ func TestSelectiveMetricsCost(t *testing.T) {
 	}
 }
 
+// checkIndexedCost holds the prototype on a fresh dataset to the current
+// query's calls with these changes, for P metrics partitions listed, M
+// manifests those listings yield, S snapshots in the dataset, and Q
+// partitions whose references a source-prefixed ListPartitions probes:
+// P more Lists (and the dataset-wide listing in place of the segments
+// listing), S - M fewer manifest Gets, Q more Exists, and P + 1 more metadata
+// Gets, one per Manifests call and one for the check after the listings.
+// Pages differ by P plus the pages the two listings differ by; the log
+// reports them.
+func checkIndexedCost(t *testing.T, s costShape, query string, current, selective discoveryCost) {
+	t.Helper()
+	snapshots := int64(s.legacy + s.unrelated + s.itemized)
+	var p, m, q int64
+	switch query {
+	case "run=historical":
+		p, m = 1, 1
+	case "source=modern":
+		q = int64(s.itemized)
+	case "source=historical":
+		p, m, q = int64(s.legacy), int64(s.legacy), int64(s.legacy)
+	case "unscoped":
+		p, m = int64(s.legacy), int64(s.legacy)
+	}
+	want := current
+	want.Lists += p
+	want.ManifestGets -= snapshots - m
+	want.Exists += q
+	want.OtherGets += p + 1
+	want.Keys, want.MaxList, want.Pages = selective.Keys, selective.MaxList, selective.Pages
+	if selective != want {
+		t.Errorf("fresh %+v %s: selective %+v, want %+v", s, query, selective, want)
+	}
+}
+
 // checkFallbackCost holds the prototype's fallback to the current query's
-// calls, plus one pointer Get and one marker Exists for its IndexComplete.
+// calls, plus the two metadata Gets and two Exists of its IndexComplete on an
+// unmigrated dataset.
 func checkFallbackCost(t *testing.T, s costShape, query string, current, selective discoveryCost) {
 	t.Helper()
 	want := current
-	want.OtherGets++
-	want.Exists++
+	want.OtherGets += 2
+	want.Exists += 2
 	if selective != want {
 		t.Errorf("unmigrated %+v %s: selective %+v, want %+v", s, query, selective, want)
 	}
