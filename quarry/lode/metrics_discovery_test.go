@@ -553,8 +553,12 @@ func TestSelectiveMetrics_MissingPartitionCopy(t *testing.T) {
 			copyKey = key
 		}
 	}
+	dir, _, found := strings.Cut(copyKey, "/segments/")
+	if !found {
+		t.Fatalf("no partition copy of %s", h1.ID)
+	}
 	f.remove(copyKey)
-	rel := strings.TrimPrefix(copyKey[:strings.Index(copyKey, "/segments/")], "datasets/quarry/partitions/")
+	rel := strings.TrimPrefix(dir, "datasets/quarry/partitions/")
 	part, err := lode.ParsePartitionPath(rel)
 	if err != nil {
 		t.Fatal(err)
