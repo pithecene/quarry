@@ -289,8 +289,11 @@ unless the change states that no other prune runs concurrently. The read
 ahead reduces calls made in turn, not calls in total. Today each run costs 2
 serial `Get`. With the read ahead, a ruled-out run costs 1 serial `Exists`
 but 3 calls in total, and a run read again with `FindRun` still costs 2
-serial `Get` and 4 calls in total. The change would trade added requests for
-less serial latency, and its review would weigh both. The decisions, the key order of the
+serial `Get` and 4 calls in total. These counts hold while the run's start
+record remains. When another prune has removed it, `FindRun` stops at the
+missing start record (`quarry/reader/runs.go`): 1 `Get` today, and 3 calls
+in total with the read ahead. The change would trade added requests for less
+serial latency, and its review would weigh both. The decisions, the key order of the
 report, and every destructive step stay serial and unchanged: the expiry
 preview, the inventory re-read after it, the Volume dry runs, and the head
 and late-commit checks. A change of that kind needs its own authorization
