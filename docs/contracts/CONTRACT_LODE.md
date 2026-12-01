@@ -507,25 +507,26 @@ codec, the dataset's compressor and checksum, and Lode's default path names.
   across that boundary must restore the dataset as it was before the first
   format 1.2.0 snapshot commit. A run record that `index rebuild` backfills is
   no snapshot commit.
-- Quarry v0.20.4 and earlier do not support format 1.3.0 and do not refuse
-  it. Lode v0.18.7, which Quarry v0.20.4 uses, checks no list of allowed
-  format versions, ignores manifest fields that it does not know, and compares
-  neither the format version nor the publication protocol with a writer's
-  settings. Two risks follow, and they differ:
-  - An older Quarry writer appends commits without partition references.
-    After such a commit, Lode's reads with `RequireComplete` fail with
-    `ErrIndexIncomplete`, `IndexComplete` reports false, and Lode's writers
-    refuse further commits with `ErrSettingsMismatch` (Lode
+- Quarry v0.20.4 and earlier do not support format 1.3.0 or its index-first
+  publication protocol, and an operator cannot rely on an older release to
+  refuse a format 1.3.0 dataset. Older processes pose two different risks:
+  - An older Quarry writer can append a commit without partition references.
+    On a dataset that holds Lode's index marker (`index-complete.json`), such
+    a commit makes Lode's reads with `RequireComplete` fail with
+    `ErrIndexIncomplete`, makes `IndexComplete` report false, and makes
+    Lode's writers refuse further commits with `ErrSettingsMismatch` (Lode
     `CONTRACT_LAYOUT.md`).
-  - An older `quarry prune`, or another maintenance process built on Lode
-    v0.18.7 or earlier, expires snapshots in a dataset whose partition
-    references and index marker it does not know, and with `--sweep-grace`
-    it also sweeps that dataset. No release supports that combination.
+  - An older maintenance process, such as an older `quarry prune` or an
+    expiry or sweep job built on an older Lode, expires or sweeps a dataset
+    whose partition references and index marker it does not know. No release
+    supports that combination.
 - Before Lode's `maintain.MigrateIndexFirst` migrates a dataset in place,
-  every older Quarry writer and every older prune MUST be stopped and kept
-  from the dataset. Where that cannot be guaranteed, the migration targets a
-  new dataset name instead. A run record that names an older Quarry version
-  does not show that no older process is still running.
+  every older process that can mutate the dataset MUST be stopped and kept
+  from it: Quarry writers, `quarry prune`, and every expiry or sweep job
+  built on an older Lode. Where that cannot be guaranteed, the old dataset
+  stays untouched, and upgraded clients cut over to a new dataset that the
+  older processes cannot reach. A run record that names an older Quarry
+  version does not show that no older process is still running.
 - `maintain.MigrateIndexFirst(ctx, factory, id, maintain.WithDryRun())`
   previews the migration and writes nothing. After the migration,
   `inspect.VerifyDataset` checks the dataset, and its report must be
@@ -533,9 +534,9 @@ codec, the dataset's compressor and checksum, and Lode's default path names.
   manifests, partition references, tombstones, and the index marker, and
   verifies no data object checksum.
 - No downgrade across format 1.3.0 is supported. Returning to Quarry v0.20.4
-  or earlier after a migration, or after the first format 1.3.0 snapshot
-  commit, requires restoring the dataset as it was before that point, or
-  keeping a dataset that was never migrated.
+  or earlier requires restoring the dataset to a point before the earlier of
+  its first format 1.3.0 snapshot commit and the start of an in-place
+  migration, or using a separate dataset that has crossed neither point.
 
 ---
 
