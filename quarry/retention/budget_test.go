@@ -167,7 +167,7 @@ func (m *budgetMeter) call(op, key string, fn func() error) *phaseStats {
 	if errors.Is(err, lode.ErrNotFound) {
 		s.NotFound[op]++
 	}
-	if op == "List" {
+	if op == "List" || op == "ListPrefixes" {
 		s.Prefixes[key]++
 	}
 	return s
@@ -239,10 +239,11 @@ func (m *budgetMeter) ListPrefixes(ctx context.Context, prefix string) ([]string
 	}
 	var out []string
 	var err error
-	m.call("ListPrefixes", prefix, func() error {
+	s := m.call("ListPrefixes", prefix, func() error {
 		out, err = pl.ListPrefixes(ctx, prefix)
 		return err
 	})
+	m.add(&s.ListedKeys, int64(len(out)))
 	return out, err
 }
 
@@ -612,10 +613,10 @@ func samePhaseCalls(a, b pruneBudget) []string {
 	return diff
 }
 
-// outsideRun returns each List of the run's phases whose prefix lies outside
-// the directories one located run may list: its selector's run records, its
-// partition, and its artifact directory. The sweep is dataset-wide by design
-// and is checked apart.
+// outsideRun returns each listing, List or ListPrefixes, of every phase of a
+// prune without a sweep whose prefix lies outside the directories one located
+// run may list: its selector's run records, its partition, and its artifact
+// directory.
 func outsideRun(b pruneBudget, sel reader.Selector, cfg qlode.Config) []string {
 	allowed := []string{
 		qlode.RunRecordPrefix("quarry", sel.Source, sel.Category, sel.Day),
@@ -624,9 +625,6 @@ func outsideRun(b pruneBudget, sel reader.Selector, cfg qlode.Config) []string {
 	}
 	var out []string
 	for name, s := range b.Phases {
-		if strings.HasPrefix(name, "sweep-") {
-			continue
-		}
 		for prefix := range s.Prefixes {
 			if !slices.ContainsFunc(allowed, func(a string) bool { return strings.HasPrefix(prefix, a) }) {
 				out = append(out, name+": "+prefix)
@@ -650,32 +648,34 @@ func TestPruneRequestBudget_FixedRunAcrossDatasetSizes(t *testing.T) {
 	sizes := []int{4, 16}
 	var want []runDecision // the modern form's decisions, which every form must repeat
 	for _, kind := range budgetKinds {
-		budgets := make([]pruneBudget, len(sizes))
-		for i, n := range sizes {
-			f := newFixture(t)
-			writeFixedRunFixture(f, n)
-			f.toKind(kind)
-			report, budget := f.dryRun(Options{Selector: targetSelector, RunID: "t1", Policy: Policy{Succeeded: dueAge}})
-			t.Logf("%s unrelated=%d: %s", kind, n, budget)
-			got := decisions(report)
-			if want == nil {
-				want = got
-				if len(got) != 1 || !got[0].Pruned || got[0].Kept != "" {
-					t.Fatalf("modern decisions %+v, want t1 pruned", got)
+		t.Run(string(kind), func(t *testing.T) {
+			budgets := make([]pruneBudget, len(sizes))
+			for i, n := range sizes {
+				f := newFixture(t)
+				writeFixedRunFixture(f, n)
+				f.toKind(kind)
+				report, budget := f.dryRun(Options{Selector: targetSelector, RunID: "t1", Policy: Policy{Succeeded: dueAge}})
+				t.Logf("%s unrelated=%d: %s", kind, n, budget)
+				got := decisions(report)
+				if want == nil {
+					want = got
+					if len(got) != 1 || !got[0].Pruned || got[0].Kept != "" {
+						t.Fatalf("modern decisions %+v, want t1 pruned", got)
+					}
 				}
+				if !slices.Equal(got, want) {
+					t.Errorf("%s unrelated=%d: decisions %+v, want %+v", kind, n, got, want)
+				}
+				budgets[i] = budget
 			}
-			if !slices.Equal(got, want) {
-				t.Errorf("%s unrelated=%d: decisions %+v, want %+v", kind, n, got, want)
-			}
-			budgets[i] = budget
-		}
-		checkFixedRunGrowth(t, kind, budgets[0], budgets[1])
+			checkFixedRunGrowth(t, kind, budgets[0], budgets[1])
+		})
 	}
 }
 
 // checkFixedRunGrowth holds an index-complete form to the same calls at both
-// sizes, with every listing inside the run, and the unmigrated control to an
-// inventory that lists the dataset.
+// sizes, with every listing inside the run at each size, and the unmigrated
+// control to an inventory that lists the dataset.
 func checkFixedRunGrowth(t *testing.T, kind fixtureKind, small, large pruneBudget) {
 	t.Helper()
 	if kind == kindUnmigrated {
@@ -688,8 +688,10 @@ func checkFixedRunGrowth(t *testing.T, kind fixtureKind, small, large pruneBudge
 	if diff := samePhaseCalls(small, large); len(diff) > 0 {
 		t.Errorf("%s calls grew with unrelated runs: %v", kind, diff)
 	}
-	if outside := outsideRun(large, targetSelector, targetConfig); len(outside) > 0 {
-		t.Errorf("%s listings outside the run: %v", kind, outside)
+	for name, b := range map[string]pruneBudget{"small": small, "large": large} {
+		if outside := outsideRun(b, targetSelector, targetConfig); len(outside) > 0 {
+			t.Errorf("%s %s listings outside the run: %v", kind, name, outside)
+		}
 	}
 }
 
@@ -722,21 +724,23 @@ func TestPruneRequestBudget_EligibleRuns(t *testing.T) {
 	t.Parallel()
 	const total = 16
 	for _, kind := range budgetKinds {
-		for _, due := range []int{2, 4, 8} {
-			f := newFixture(t)
-			writeEligibleFixture(f, total, due)
-			f.toKind(kind)
-			report, budget := f.dryRun(Options{Policy: Policy{Succeeded: dueAge}})
-			t.Logf("%s due=%d: examined=%d due=%d completed=%d %s", kind, due, report.RunsScanned, report.RunsScanned-report.NotDue, report.RunsPruned, budget)
-			if report.RunsScanned != total || report.RunsPruned != due || report.RunsKept != 0 {
-				t.Errorf("%s due=%d: examined %d pruned %d kept %d", kind, due, report.RunsScanned, report.RunsPruned, report.RunsKept)
+		t.Run(string(kind), func(t *testing.T) {
+			for _, due := range []int{2, 4, 8} {
+				f := newFixture(t)
+				writeEligibleFixture(f, total, due)
+				f.toKind(kind)
+				report, budget := f.dryRun(Options{Policy: Policy{Succeeded: dueAge}})
+				t.Logf("%s due=%d: examined=%d due=%d completed=%d %s", kind, due, report.RunsScanned, report.RunsScanned-report.NotDue, report.RunsPruned, budget)
+				if report.RunsScanned != total || report.RunsPruned != due || report.RunsKept != 0 {
+					t.Errorf("%s due=%d: examined %d pruned %d kept %d", kind, due, report.RunsScanned, report.RunsPruned, report.RunsKept)
+				}
+				if kind == kindUnmigrated {
+					checkUnmigratedInventory(t, budget, due)
+					continue
+				}
+				checkExactBudget(t, fmt.Sprintf("%s due=%d", kind, due), budget, indexCompleteBudget(total, int64(due)))
 			}
-			if kind == kindUnmigrated {
-				checkUnmigratedInventory(t, budget, due)
-				continue
-			}
-			checkExactBudget(t, fmt.Sprintf("%s due=%d", kind, due), budget, indexCompleteBudget(total, int64(due)))
-		}
+		})
 	}
 }
 
@@ -783,9 +787,11 @@ func TestPruneRequestBudget_UnterminatedRunReadsVolumeHeads(t *testing.T) {
 	if got := decisions(report); len(got) != 1 || !got[0].Pruned || got[0].Volumes != 1 {
 		t.Fatalf("decisions %+v, want t1 pruned with its Volume", got)
 	}
-	first, again := budget.Phases["volume-heads"].Calls, budget.Phases["volume-heads-again"].Calls
-	if len(first) == 0 || !maps.Equal(first, again) {
-		t.Errorf("Volume head reads: first %v, again %v; want the same reads twice", first, again)
+	// Each read lists the run's Volumes and reads the one Volume's head.
+	for _, phase := range []string{"volume-heads", "volume-heads-again"} {
+		if got, want := budget.Phases[phase].Calls, map[string]int64{"List": 1, "Get": 1}; !maps.Equal(got, want) {
+			t.Errorf("%s calls = %v, want %v", phase, got, want)
+		}
 	}
 	if outside := outsideRun(budget, targetSelector, targetConfig); len(outside) > 0 {
 		t.Errorf("listings outside the run: %v", outside)
@@ -802,16 +808,18 @@ func TestPruneRequestBudget_Sweep(t *testing.T) {
 		"sweep-artifacts": {"artifacts/quarry/": 1},
 	}
 	for _, kind := range budgetKinds {
-		f := newFixture(t)
-		writeFixedRunFixture(f, 4)
-		f.toKind(kind)
-		_, budget := f.dryRun(Options{Selector: targetSelector, RunID: "t1", Policy: Policy{Succeeded: dueAge}, SweepGrace: time.Hour})
-		t.Logf("%s sweep: %s", kind, budget)
-		for phase, prefixes := range want {
-			if got := budget.Phases[phase].Prefixes; !maps.Equal(got, prefixes) {
-				t.Errorf("%s %s lists %v, want %v", kind, phase, got, prefixes)
+		t.Run(string(kind), func(t *testing.T) {
+			f := newFixture(t)
+			writeFixedRunFixture(f, 4)
+			f.toKind(kind)
+			_, budget := f.dryRun(Options{Selector: targetSelector, RunID: "t1", Policy: Policy{Succeeded: dueAge}, SweepGrace: time.Hour})
+			t.Logf("%s sweep: %s", kind, budget)
+			for phase, prefixes := range want {
+				if got := budget.Phases[phase].Prefixes; !maps.Equal(got, prefixes) {
+					t.Errorf("%s %s lists %v, want %v", kind, phase, got, prefixes)
+				}
 			}
-		}
+		})
 	}
 }
 
@@ -829,8 +837,11 @@ func TestPruneRequestBudget_CanceledRunKeepsCounts(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("Prune = %v, want context.Canceled", err)
 	}
-	if report.RunsScanned == 0 || report.RunsScanned >= total {
-		t.Errorf("examined %d of %d runs, want a partial prune", report.RunsScanned, total)
+	// The meter cancels at its 40th call; the prune stops at the next call
+	// that observes the context, which on this fixture is during the third
+	// due run, after two completed.
+	if examined, due, completed := report.RunsScanned, report.RunsScanned-report.NotDue, report.RunsPruned; examined != 3 || due != 3 || completed != 2 {
+		t.Errorf("examined %d, due %d, completed %d; want 3, 3, 2", examined, due, completed)
 	}
 	if n := budget.mutations(); n != 0 {
 		t.Errorf("canceled dry run issued %d mutating calls", n)

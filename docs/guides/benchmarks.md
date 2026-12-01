@@ -181,8 +181,11 @@ the same command on a dataset of this size is a regression.
 The tests in [`quarry/retention/budget_test.go`](../../quarry/retention/budget_test.go)
 measure the store calls of a prune dry run, phase by phase, on runs that the
 real write path writes into an in-memory store, with Lode v0.19.0. Each run
-writes one event, so one snapshot, one sidecar file, and one artifact Volume.
-Each dataset takes three forms:
+writes one event, so one snapshot, and one sidecar file. Two workloads differ
+in their artifact Volumes: in the eligible-run fixture every run writes one
+Volume; in the located-run fixture, which the sweep test also uses, only the
+target run writes one, and the unrelated runs and the run that holds the
+head write none. Each dataset takes three forms:
 
 - **modern**: index-complete, as the current writer leaves it.
 - **migrated**: rewritten as a format 1.2.0 writer left it, with a
@@ -266,13 +269,16 @@ measure for the consumer's dataset.
 One candidate for a later change: read the run records of examined runs, a
 bounded number at a time, ahead of the serial loop. A record read ahead can
 be stale by the time the loop reaches its run, because writes may continue
-during a prune (CONTRACT_LODE.md §Concurrency): a run can finish in between,
-and a policy that selects unterminated runs would then see a different state
-than the current loop sees. A record read ahead may therefore only rule a
-run out of the prune, and every run that the read ahead finds due is read
-again with `FindRun` before any decision, as the loop reads it now. Whether
-a stale record that rules a run out matches the current loop's behavior is a
-question for the change's review. The decisions, the key order of the
+during a prune (CONTRACT_LODE.md §Concurrency). A run whose end record was
+missing can finish in between, and with a succeeded-only policy of age zero
+the current loop would then select a run that the read ahead saw as
+unterminated. Lode's `Put` is create-only, so a run's start and end records
+do not change once written (`quarry/lode/run_records.go`). A run whose end
+record the read ahead found therefore keeps the age it measured, at the
+prune's fixed `Now`, and only such a run may be ruled out on its read ahead.
+Every other run, including each one whose end record was missing and each one
+that the read ahead finds due, is read again with `FindRun` before its
+decision, as the loop reads it now. The decisions, the key order of the
 report, and every destructive step stay serial and unchanged: the expiry
 preview, the inventory re-read after it, the Volume dry runs, and the head
 and late-commit checks. A change of that kind needs its own authorization
