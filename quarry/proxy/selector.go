@@ -350,19 +350,3 @@ func (s *Selector) Stats(poolName string) (*PoolStats, error) {
 	}
 	return stats, nil
 }
-
-// CleanExpiredSticky removes expired sticky entries from all pools.
-// Call periodically to prevent unbounded growth.
-func (s *Selector) CleanExpiredSticky() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	now := time.Now()
-	for _, state := range s.pools {
-		for key, entry := range state.stickyMap {
-			if entry.expiresAt != nil && entry.expiresAt.Before(now) {
-				delete(state.stickyMap, key)
-			}
-		}
-	}
-}
