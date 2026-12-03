@@ -3,8 +3,9 @@ package cmd
 import (
 	"context"
 	"fmt"
+	"maps"
 	"os"
-	"sort"
+	"slices"
 	"time"
 
 	"github.com/pithecene/quarry/iox"
@@ -221,8 +222,7 @@ func printMetrics(snap metrics.Snapshot) {
 	fmt.Printf("events_persisted_total:          %d\n", snap.EventsPersisted)
 	fmt.Printf("events_dropped_total:            %d\n", snap.EventsDropped)
 	// Deterministic output order for dropped-by-type breakdown
-	droppedTypes := sortedKeys(snap.DroppedByType)
-	for _, eventType := range droppedTypes {
+	for _, eventType := range slices.Sorted(maps.Keys(snap.DroppedByType)) {
 		fmt.Printf("  events_dropped{type=%s}:      %d\n", eventType, snap.DroppedByType[eventType])
 	}
 
@@ -240,14 +240,4 @@ func printMetrics(snap metrics.Snapshot) {
 
 	// Dimensions
 	fmt.Printf("\n  policy=%s executor=%s storage_backend=%s\n", snap.Policy, snap.Executor, snap.StorageBackend)
-}
-
-// sortedKeys returns map keys in sorted order for deterministic output.
-func sortedKeys(m map[string]int64) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
 }
