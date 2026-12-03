@@ -97,7 +97,7 @@ func (p *BufferedPolicy) IngestEvent(_ context.Context, envelope *types.EventEnv
 		return ErrPolicyClosed
 	}
 
-	p.stats.incTotalEventsLocked()
+	p.stats.incTotalEvents()
 
 	eventSize := p.estimateEventSize(envelope)
 
@@ -122,7 +122,7 @@ func (p *BufferedPolicy) IngestEvent(_ context.Context, envelope *types.EventEnv
 	}
 
 	// No room even after eviction, or no droppable events to evict
-	p.stats.incErrorsLocked()
+	p.stats.incErrors()
 	p.logBufferOverflow(envelope.Type)
 	return ErrBufferFull
 }
@@ -131,7 +131,6 @@ func (p *BufferedPolicy) IngestEvent(_ context.Context, envelope *types.EventEnv
 func (p *BufferedPolicy) appendEvent(envelope *types.EventEnvelope, eventSize int64) {
 	p.eventBuffer = append(p.eventBuffer, envelope)
 	p.bufferBytes += eventSize
-	p.stats.setBufferSizeLocked(p.bufferBytes)
 }
 
 // Flush writes the buffered events to the sink at least once. On failure
@@ -147,7 +146,7 @@ func (p *BufferedPolicy) Flush(ctx context.Context) error {
 	case <-ctx.Done():
 		// Another flush still holds the sink: this one never started.
 		p.mu.Lock()
-		p.stats.incErrorsLocked()
+		p.stats.incErrors()
 		p.mu.Unlock()
 		p.logFlushFailure(ctx.Err())
 		return ctx.Err()
@@ -157,7 +156,7 @@ func (p *BufferedPolicy) Flush(ctx context.Context) error {
 	// The flush writes a copy of the buffer and marks it in flight, so eviction
 	// leaves it alone and events that arrive during the write stay buffered.
 	p.mu.Lock()
-	p.stats.incFlushLocked()
+	p.stats.incFlush()
 	events := slices.Clone(p.eventBuffer)
 	p.inFlight = len(events)
 	p.mu.Unlock()
@@ -166,13 +165,13 @@ func (p *BufferedPolicy) Flush(ctx context.Context) error {
 		if err := markedWrite(ctx, p.sink, events); err != nil {
 			p.mu.Lock()
 			p.inFlight = 0
-			p.stats.incErrorsLocked()
+			p.stats.incErrors()
 			p.mu.Unlock()
 			p.logFlushFailure(err)
 			return err
 		}
 		p.mu.Lock()
-		p.stats.incEventsPersistedLocked(int64(len(events)))
+		p.stats.incEventsPersisted(int64(len(events)))
 		p.mu.Unlock()
 	}
 
@@ -194,7 +193,6 @@ func (p *BufferedPolicy) recalculateBufferBytes() {
 		total += p.estimateEventSize(event)
 	}
 	p.bufferBytes = total
-	p.stats.setBufferSizeLocked(p.bufferBytes)
 }
 
 // Close flushes remaining data and closes the sink.
@@ -230,7 +228,7 @@ func (p *BufferedPolicy) Stats() Stats {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	return p.stats.snapshotLocked(p.bufferBytes)
+	return p.stats.snapshot(p.bufferBytes)
 }
 
 // hasRoomForEvent checks if the buffer can accept an event of the given size.
@@ -260,7 +258,6 @@ func (p *BufferedPolicy) dropOldestDroppable() bool {
 			eventSize := p.estimateEventSize(event)
 			p.eventBuffer = slices.Delete(p.eventBuffer, i, i+1)
 			p.bufferBytes -= eventSize
-			p.stats.setBufferSizeLocked(p.bufferBytes)
 			p.stats.incEventsDroppedLocked(eventType)
 			p.logDrop(eventType, "evicted_for_non_droppable")
 			return true

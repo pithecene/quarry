@@ -102,13 +102,12 @@ func estimateEventSize(envelope *types.EventEnvelope) int64 {
 //   - droppedByType map requires caller-provided synchronization:
 //     StrictPolicy never writes (safe without lock);
 //     Buffered/StreamingPolicy guard under their own mu.
-//   - snapshot() reads atomics individually (relaxed consistency, suitable for observability).
-//   - snapshotLocked() reads atomics under caller's mu (consistent with buffer state).
+//   - snapshot() reads atomics individually. Buffered/StreamingPolicy call it
+//     under their own mu, which keeps it consistent with buffer state.
 type statsRecorder struct {
 	totalEvents     atomic.Int64
 	eventsPersisted atomic.Int64
 	eventsDropped   atomic.Int64
-	bufferSize      atomic.Int64
 	flushCount      atomic.Int64
 	errors          atomic.Int64
 
@@ -130,39 +129,16 @@ func (r *statsRecorder) incEventsPersisted(n int64) { r.eventsPersisted.Add(n) }
 func (r *statsRecorder) incErrors()                 { r.errors.Add(1) }
 func (r *statsRecorder) incFlush()                  { r.flushCount.Add(1) }
 
-func (r *statsRecorder) snapshot() Stats {
-	s := Stats{
-		TotalEvents:     r.totalEvents.Load(),
-		EventsPersisted: r.eventsPersisted.Load(),
-		EventsDropped:   r.eventsDropped.Load(),
-		BufferSize:      r.bufferSize.Load(),
-		FlushCount:      r.flushCount.Load(),
-		Errors:          r.errors.Load(),
-		DroppedByType:   make(map[types.EventType]int64, len(r.droppedByType)),
-	}
-	maps.Copy(s.DroppedByType, r.droppedByType)
-	return s
-}
-
-// --- Caller-locked methods ---
-// These use atomic operations for counters (lock-free). Map operations on
-// droppedByType still require the caller to hold its policy mu.
-
-func (r *statsRecorder) incTotalEventsLocked()            { r.totalEvents.Add(1) }
-func (r *statsRecorder) incEventsPersistedLocked(n int64) { r.eventsPersisted.Add(n) }
-
+// incEventsDroppedLocked writes droppedByType, so the caller must hold its
+// policy mu.
 func (r *statsRecorder) incEventsDroppedLocked(eventType types.EventType) {
 	r.eventsDropped.Add(1)
 	r.droppedByType[eventType]++
 }
 
-func (r *statsRecorder) incErrorsLocked()                { r.errors.Add(1) }
-func (r *statsRecorder) incFlushLocked()                 { r.flushCount.Add(1) }
-func (r *statsRecorder) setBufferSizeLocked(bytes int64) { r.bufferSize.Store(bytes) }
-
-// snapshotLocked returns a snapshot of stats with the given bufferSize.
-// Caller must hold its policy mu (required for droppedByType map access).
-func (r *statsRecorder) snapshotLocked(bufferSize int64) Stats {
+// snapshot returns a snapshot of stats with the given bufferSize. A caller
+// that writes droppedByType must hold its policy mu.
+func (r *statsRecorder) snapshot(bufferSize int64) Stats {
 	s := Stats{
 		TotalEvents:     r.totalEvents.Load(),
 		EventsPersisted: r.eventsPersisted.Load(),
