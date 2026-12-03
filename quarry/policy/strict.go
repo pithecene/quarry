@@ -67,5 +67,5 @@ func (p *StrictPolicy) Close() error {
 
 // Stats returns policy statistics.
 func (p *StrictPolicy) Stats() Stats {
-	return p.stats.snapshot()
+	return p.stats.snapshot(0)
 }

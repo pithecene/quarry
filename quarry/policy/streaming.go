@@ -163,10 +163,9 @@ func (p *StreamingPolicy) IngestEvent(ctx context.Context, envelope *types.Event
 		return err
 	}
 
-	p.stats.incTotalEventsLocked()
+	p.stats.incTotalEvents()
 	p.eventBuffer = append(p.eventBuffer, envelope)
 	p.bufferBytes += eventSize
-	p.stats.setBufferSizeLocked(p.retainedBytesLocked())
 
 	// Check count trigger first, then capacity trigger as safety valve.
 	// Capacity flush prevents deadlock when flush_count > streamingMaxBufferEvents
@@ -214,7 +213,7 @@ func (p *StreamingPolicy) flushUnless(ctx context.Context, trigger FlushTrigger,
 	case <-ctx.Done():
 		// Another flush still holds the sink: this one never started.
 		p.mu.Lock()
-		p.stats.incErrorsLocked()
+		p.stats.incErrors()
 		p.mu.Unlock()
 		p.logFlushFailure(trigger, ctx.Err())
 		return ctx.Err()
@@ -240,7 +239,7 @@ func (p *StreamingPolicy) flushUnless(ctx context.Context, trigger FlushTrigger,
 		p.flushByCapacity++
 	}
 
-	p.stats.incFlushLocked()
+	p.stats.incFlush()
 
 	events := p.eventBuffer
 
@@ -260,7 +259,7 @@ func (p *StreamingPolicy) flushUnless(ctx context.Context, trigger FlushTrigger,
 	if err := markedWrite(ctx, p.sink, events); err != nil {
 		// Restore the buffer: prepend old data before any new data
 		p.mu.Lock()
-		p.stats.incErrorsLocked()
+		p.stats.incErrors()
 		p.eventBuffer = append(events, p.eventBuffer...)
 		p.writing, p.writingBytes = 0, 0
 		p.recalculateBufferBytes()
@@ -270,8 +269,7 @@ func (p *StreamingPolicy) flushUnless(ctx context.Context, trigger FlushTrigger,
 	}
 	p.mu.Lock()
 	p.writing, p.writingBytes = 0, 0
-	p.stats.setBufferSizeLocked(p.retainedBytesLocked())
-	p.stats.incEventsPersistedLocked(int64(len(events)))
+	p.stats.incEventsPersisted(int64(len(events)))
 	p.mu.Unlock()
 
 	p.logFlush(trigger, len(events))
@@ -326,7 +324,7 @@ func (p *StreamingPolicy) Stats() Stats {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	s := p.stats.snapshotLocked(p.retainedBytesLocked())
+	s := p.stats.snapshot(p.retainedBytesLocked())
 	s.FlushTriggers = map[string]int64{
 		string(FlushTriggerCount):       p.flushByCount,
 		string(FlushTriggerInterval):    p.flushByInterval,
@@ -385,7 +383,6 @@ func (p *StreamingPolicy) recalculateBufferBytes() {
 		total += p.estimateEventSize(event)
 	}
 	p.bufferBytes = total
-	p.stats.setBufferSizeLocked(p.retainedBytesLocked())
 }
 
 // retainedBytesLocked is what the byte bound counts: the buffer and the batch
