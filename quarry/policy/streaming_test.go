@@ -312,7 +312,7 @@ func TestStreamingPolicy_Stats_CountersAccurate(t *testing.T) {
 	}
 }
 
-func TestStreamingPolicy_FlushTriggerStats(t *testing.T) {
+func TestStreamingPolicy_StatsFlushTriggers(t *testing.T) {
 	t.Parallel()
 
 	sink := policy.NewStubSink()
@@ -329,12 +329,12 @@ func TestStreamingPolicy_FlushTriggerStats(t *testing.T) {
 	// Termination trigger
 	_ = pol.Flush(t.Context())
 
-	triggerStats := pol.FlushTriggerStats()
-	if triggerStats[policy.FlushTriggerCount] != 1 {
-		t.Errorf("expected 1 count trigger, got %d", triggerStats[policy.FlushTriggerCount])
+	triggerStats := pol.Stats().FlushTriggers
+	if triggerStats[string(policy.FlushTriggerCount)] != 1 {
+		t.Errorf("expected 1 count trigger, got %d", triggerStats[string(policy.FlushTriggerCount)])
 	}
-	if triggerStats[policy.FlushTriggerTermination] != 1 {
-		t.Errorf("expected 1 termination trigger, got %d", triggerStats[policy.FlushTriggerTermination])
+	if triggerStats[string(policy.FlushTriggerTermination)] != 1 {
+		t.Errorf("expected 1 termination trigger, got %d", triggerStats[string(policy.FlushTriggerTermination)])
 	}
 }
 
@@ -359,9 +359,9 @@ func TestStreamingPolicy_IntervalTrigger(t *testing.T) {
 		t.Errorf("expected 1 event written by interval flush, got %d", sink.Stats().EventsWritten)
 	}
 
-	triggerStats := pol.FlushTriggerStats()
-	if triggerStats[policy.FlushTriggerInterval] < 1 {
-		t.Errorf("expected at least 1 interval trigger, got %d", triggerStats[policy.FlushTriggerInterval])
+	triggerStats := pol.Stats().FlushTriggers
+	if triggerStats[string(policy.FlushTriggerInterval)] < 1 {
+		t.Errorf("expected at least 1 interval trigger, got %d", triggerStats[string(policy.FlushTriggerInterval)])
 	}
 }
 
