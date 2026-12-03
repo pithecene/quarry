@@ -171,7 +171,7 @@ Quarry is **TypeScript-first, ESM-only, modern by default**.
 
 - **Allowed**: One public entrypoint per package (e.g. `src/index.ts`)
 - **Forbidden in SDK**: Internal barrel files (all exports in public entrypoint)
-- **Allowed in internal packages** (e.g. `executor-node/`): Internal entrypoints for subsystems (e.g. `src/ipc/index.ts`)
+- **Allowed in internal packages** (e.g. `executor-node/`): Internal entrypoints for subsystems
 - Public entrypoints must import directly from source files
 
 ---
