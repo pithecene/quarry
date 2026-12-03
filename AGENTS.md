@@ -210,6 +210,11 @@ commit of the release, and the notes therefore hold no list of pull
 requests. A link to a pull request, an issue, or a guide stands in the
 entry that it serves.
 
+The tags of v0.21.0 and v0.22.0 still hold a References section, because
+a published tag keeps its message, and the bodies of those releases on
+GitHub no longer hold it. A maintainer who restores one of those bodies
+from its tag removes the section again.
+
 Releases are monotonic: the release workflow rejects a tag lower than any
 released tag before publishing anything. Publishing jobs publish versioned
 artifacts only; npm `latest` and GHCR `:latest` / `:slim` are owned by a
