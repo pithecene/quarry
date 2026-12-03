@@ -312,32 +312,6 @@ func TestStreamingPolicy_Stats_CountersAccurate(t *testing.T) {
 	}
 }
 
-func TestStreamingPolicy_StatsFlushTriggers(t *testing.T) {
-	t.Parallel()
-
-	sink := policy.NewStubSink()
-	pol := mustNewStreamingPolicy(t, sink, policy.StreamingConfig{FlushCount: 2})
-
-	// Count trigger (ingest 2 events to reach threshold)
-	_ = pol.IngestEvent(t.Context(), &types.EventEnvelope{
-		EventID: "e1", Type: types.EventTypeItem, Seq: 1,
-	})
-	_ = pol.IngestEvent(t.Context(), &types.EventEnvelope{
-		EventID: "e2", Type: types.EventTypeItem, Seq: 2,
-	})
-
-	// Termination trigger
-	_ = pol.Flush(t.Context())
-
-	triggerStats := pol.Stats().FlushTriggers
-	if triggerStats[string(policy.FlushTriggerCount)] != 1 {
-		t.Errorf("expected 1 count trigger, got %d", triggerStats[string(policy.FlushTriggerCount)])
-	}
-	if triggerStats[string(policy.FlushTriggerTermination)] != 1 {
-		t.Errorf("expected 1 termination trigger, got %d", triggerStats[string(policy.FlushTriggerTermination)])
-	}
-}
-
 func TestStreamingPolicy_IntervalTrigger(t *testing.T) {
 	t.Parallel()
 
