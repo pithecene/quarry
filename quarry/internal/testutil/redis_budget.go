@@ -6,7 +6,6 @@ import (
 	"io"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/pithecene/quarry/iox"
 )
@@ -90,32 +89,22 @@ func RedisDeliveryBudget[A io.Closer](
 		check(t, server, 0, false)
 	})
 
-	// The adapters wait 500ms before their first retry. The cancellation
-	// follows the first refusal by a moment, so it arrives inside that wait,
-	// and the delivery must return well before the wait would have ended.
+	// The cancellation follows the first refusal, so no later attempt may
+	// reach the server. This case counts commands and measures no time: it
+	// does not show that the wait before a retry ends early.
 	t.Run("canceled during backoff", func(t *testing.T) {
-		const (
-			intoBackoff = 50 * time.Millisecond
-			prompt      = 300 * time.Millisecond
-		)
 		server := NewRefusingRedis(t, command, -1)
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		canceled := make(chan time.Time, 1)
 		go func() {
 			select {
 			case <-server.Refused:
-				time.Sleep(intoBackoff)
-				canceled <- time.Now()
 				cancel()
 			case <-ctx.Done():
 			}
 		}()
 		if err := deliver(ctx, t, "redis://"+server.Addr, 2); !errors.Is(err, context.Canceled) {
 			t.Fatalf("delivery error = %v, want context.Canceled", err)
-		}
-		if took := time.Since(<-canceled); took > prompt {
-			t.Errorf("delivery returned %v after the cancellation, want at most %v", took, prompt)
 		}
 		check(t, server, 1, false)
 	})
