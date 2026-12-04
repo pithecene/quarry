@@ -334,20 +334,6 @@ func (p *StreamingPolicy) Stats() Stats {
 	return s
 }
 
-// FlushTriggerStats returns per-trigger flush counts for observability.
-// These are additive to the base Stats per CONTRACT_POLICY.md streaming section.
-func (p *StreamingPolicy) FlushTriggerStats() map[FlushTrigger]int64 {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	return map[FlushTrigger]int64{
-		FlushTriggerCount:       p.flushByCount,
-		FlushTriggerInterval:    p.flushByInterval,
-		FlushTriggerTermination: p.flushByTermination,
-		FlushTriggerCapacity:    p.flushByCapacity,
-	}
-}
-
 // intervalLoop runs in a goroutine and triggers flushes on the configured interval.
 func (p *StreamingPolicy) intervalLoop() {
 	defer close(p.loopDone)
