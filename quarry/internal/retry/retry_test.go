@@ -3,6 +3,8 @@ package retry_test
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -10,43 +12,46 @@ import (
 	"github.com/pithecene/quarry/internal/retry"
 )
 
-var errRefused = errors.New("refused")
+// refusal is the error of one failed attempt, told apart by its number.
+type refusal int
+
+func (r refusal) Error() string { return fmt.Sprintf("refusal %d", int(r)) }
 
 // Each case fails a number of attempts and then succeeds. Virtual time shows
-// the waits: none before the first attempt, then 500 ms, 1 s, and 2 s.
+// when each attempt starts: the first at once, and each later one after a
+// wait of 500 ms, then 1 s, then 2 s. A delivery that runs out of attempts
+// reports the last attempt's error.
 func TestDo_AttemptsAndWaits(t *testing.T) {
 	t.Parallel()
+	const ms = time.Millisecond
 	cases := []struct {
 		name     string
 		retries  int
 		failures int
-		attempts int
-		elapsed  time.Duration
+		starts   []time.Duration
 		message  string
+		last     refusal
 	}{
-		{name: "first attempt succeeds", retries: 3, failures: 0, attempts: 1},
-		{name: "no retries", retries: 0, failures: 1, attempts: 1, message: "test: failed after 1 attempts: refused"},
-		{name: "second attempt succeeds", retries: 3, failures: 1, attempts: 2, elapsed: 500 * time.Millisecond},
-		{name: "last attempt succeeds", retries: 3, failures: 3, attempts: 4, elapsed: 3500 * time.Millisecond},
-		{name: "every attempt fails", retries: 2, failures: 3, attempts: 3, elapsed: 1500 * time.Millisecond, message: "test: failed after 3 attempts: refused"},
+		{name: "first attempt succeeds", retries: 3, failures: 0, starts: []time.Duration{0}},
+		{name: "no retries", retries: 0, failures: 1, starts: []time.Duration{0}, message: "test: failed after 1 attempts: refusal 1", last: 1},
+		{name: "second attempt succeeds", retries: 3, failures: 1, starts: []time.Duration{0, 500 * ms}},
+		{name: "last attempt succeeds", retries: 3, failures: 3, starts: []time.Duration{0, 500 * ms, 1500 * ms, 3500 * ms}},
+		{name: "every attempt fails", retries: 3, failures: 4, starts: []time.Duration{0, 500 * ms, 1500 * ms, 3500 * ms}, message: "test: failed after 4 attempts: refusal 4", last: 4},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				start := time.Now()
-				attempts := 0
-				err := retry.Do(t.Context(), "test", tc.retries, func() error {
-					attempts++
-					if attempts <= tc.failures {
-						return errRefused
+				begin := time.Now()
+				var starts []time.Duration
+				err := retry.Do(t.Context(), "test", tc.retries, func() (bool, error) {
+					starts = append(starts, time.Since(begin))
+					if len(starts) <= tc.failures {
+						return false, refusal(len(starts))
 					}
-					return nil
+					return false, nil
 				})
-				if attempts != tc.attempts {
-					t.Errorf("attempts = %d, want %d", attempts, tc.attempts)
-				}
-				if elapsed := time.Since(start); elapsed != tc.elapsed {
-					t.Errorf("waited %v, want %v", elapsed, tc.elapsed)
+				if !slices.Equal(starts, tc.starts) {
+					t.Errorf("attempts started at %v, want %v", starts, tc.starts)
 				}
 				if tc.message == "" {
 					if err != nil {
@@ -54,52 +59,77 @@ func TestDo_AttemptsAndWaits(t *testing.T) {
 					}
 					return
 				}
-				if err == nil || err.Error() != tc.message || !errors.Is(err, errRefused) {
-					t.Errorf("Do = %v, want %q wrapping the attempt's error", err, tc.message)
+				if err == nil || err.Error() != tc.message || !errors.Is(err, tc.last) {
+					t.Errorf("Do = %v, want %q wrapping the last attempt's error", err, tc.message)
 				}
 			})
 		})
 	}
 }
 
-// A final error ends the delivery at once, and Do returns the marked error
-// itself, with no name before it and no wait after it.
-func TestDo_FinalErrorEndsTheDelivery(t *testing.T) {
+// An attempt that fails with stop set ends the delivery at once. Do returns
+// its error with no name before it, and no later attempt starts.
+func TestDo_StopEndsTheDelivery(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
-		start := time.Now()
+		begin := time.Now()
 		attempts := 0
-		err := retry.Do(t.Context(), "test", 3, func() error {
+		err := retry.Do(t.Context(), "test", 3, func() (bool, error) {
 			attempts++
-			return retry.Final(errRefused)
+			return true, refusal(attempts)
 		})
-		if err != errRefused { //nolint:errorlint // Do must return the marked error itself.
-			t.Errorf("Do = %v, want the marked error itself", err)
+		if !errors.Is(err, refusal(1)) || err.Error() != "refusal 1" {
+			t.Errorf("Do = %v, want the first attempt's error as it is", err)
 		}
 		if attempts != 1 {
 			t.Errorf("attempts = %d, want 1", attempts)
 		}
-		if elapsed := time.Since(start); elapsed != 0 {
+		if elapsed := time.Since(begin); elapsed != 0 {
 			t.Errorf("waited %v, want no wait", elapsed)
 		}
 	})
 }
 
-// A context that is canceled before the delivery starts allows no attempt.
-func TestDo_CanceledBeforeTheFirstAttempt(t *testing.T) {
+// A context that is already canceled when an attempt is due allows no
+// attempt and no wait. The first case cancels before the delivery, and the
+// second cancels inside the first attempt, which then fails with retries
+// left.
+func TestDo_CanceledBeforeAnAttempt(t *testing.T) {
 	t.Parallel()
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	attempts := 0
-	err := retry.Do(ctx, "test", 3, func() error {
-		attempts++
-		return nil
-	})
-	if !errors.Is(err, context.Canceled) || err.Error() != "test: context canceled: context canceled" {
-		t.Errorf("Do = %v, want the cancellation under the name", err)
+	cases := []struct {
+		name     string
+		inside   bool
+		attempts int
+	}{
+		{name: "before the delivery", inside: false, attempts: 0},
+		{name: "inside the first attempt", inside: true, attempts: 1},
 	}
-	if attempts != 0 {
-		t.Errorf("attempts = %d, want 0", attempts)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				if !tc.inside {
+					cancel()
+				}
+				begin := time.Now()
+				attempts := 0
+				err := retry.Do(ctx, "test", 3, func() (bool, error) {
+					attempts++
+					cancel()
+					return false, refusal(attempts)
+				})
+				if !errors.Is(err, context.Canceled) || err.Error() != "test: context canceled: context canceled" {
+					t.Errorf("Do = %v, want the cancellation under the name", err)
+				}
+				if attempts != tc.attempts {
+					t.Errorf("attempts = %d, want %d", attempts, tc.attempts)
+				}
+				if elapsed := time.Since(begin); elapsed != 0 {
+					t.Errorf("waited %v, want no wait", elapsed)
+				}
+			})
+		})
 	}
 }
 
@@ -112,13 +142,13 @@ func TestDo_CanceledDuringTheWait(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		start := time.Now()
+		begin := time.Now()
 		attempts := 0
 		done := make(chan error, 1)
 		go func() {
-			done <- retry.Do(ctx, "test", 3, func() error {
+			done <- retry.Do(ctx, "test", 3, func() (bool, error) {
 				attempts++
-				return errRefused
+				return false, refusal(attempts)
 			})
 		}()
 		synctest.Wait()
@@ -140,7 +170,7 @@ func TestDo_CanceledDuringTheWait(t *testing.T) {
 		if attempts != 1 {
 			t.Errorf("attempts = %d, want 1", attempts)
 		}
-		if elapsed := time.Since(start); elapsed != 0 {
+		if elapsed := time.Since(begin); elapsed != 0 {
 			t.Errorf("waited %v, want a return before the timer fires", elapsed)
 		}
 	})

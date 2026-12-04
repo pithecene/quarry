@@ -71,15 +71,15 @@ func (a *Adapter) Publish(ctx context.Context, event *adapter.RunCompletedEvent)
 		return fmt.Errorf("webhook: marshal event: %w", err)
 	}
 
-	return retry.Do(ctx, "webhook", a.config.Retries, func() error {
+	return retry.Do(ctx, "webhook", a.config.Retries, func() (bool, error) {
 		err := a.doRequest(ctx, body)
 
 		// 4xx errors are non-retriable — stop immediately
 		var statusErr *StatusError
 		if errors.As(err, &statusErr) && statusErr.Code >= 400 && statusErr.Code < 500 {
-			return retry.Final(fmt.Errorf("webhook: non-retriable error: %w", err))
+			return true, fmt.Errorf("webhook: non-retriable error: %w", err)
 		}
-		return err
+		return false, err
 	})
 }
 

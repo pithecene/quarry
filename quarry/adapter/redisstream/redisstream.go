@@ -116,10 +116,10 @@ func (s *Sink) WriteEvents(ctx context.Context, events []*types.EventEnvelope) e
 		return nil
 	}
 
-	err := retry.Do(ctx, "redis stream", s.config.Retries, func() error {
+	err := retry.Do(ctx, "redis stream", s.config.Retries, func() (bool, error) {
 		writeCtx, cancel := context.WithTimeout(ctx, s.config.Timeout)
 		defer cancel()
-		return s.xaddBatch(writeCtx, events)
+		return false, s.xaddBatch(writeCtx, events)
 	})
 	if err != nil {
 		return err

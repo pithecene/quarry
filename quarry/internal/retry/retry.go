@@ -6,7 +6,6 @@ package retry
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"time"
 )
@@ -15,23 +14,12 @@ import (
 // one before it.
 const firstWait = 500 * time.Millisecond
 
-// finalError marks an error that ends a delivery.
-type finalError struct{ err error }
-
-func (e *finalError) Error() string { return e.err.Error() }
-
-func (e *finalError) Unwrap() error { return e.err }
-
-// Final marks err as one that no later attempt can cure. Do makes no further
-// attempt after it and returns err itself.
-func Final(err error) error { return &finalError{err: err} }
-
 // Do calls attempt once and, while it fails, at most retries more times. It
 // waits before each retry, and it checks ctx before each attempt and through
 // each wait. It returns nil after the first attempt that succeeds. An attempt
-// that returns Final(err) ends the delivery with err. Every other error that
-// Do returns opens with name.
-func Do(ctx context.Context, name string, retries int, attempt func() error) error {
+// that fails with stop set ends the delivery, and Do returns that attempt's
+// error as it is. Every other error that Do returns opens with name.
+func Do(ctx context.Context, name string, retries int, attempt func() (stop bool, err error)) error {
 	attempts := 1 + retries
 	var last error
 	for i := range attempts {
@@ -45,13 +33,13 @@ func Do(ctx context.Context, name string, retries int, attempt func() error) err
 			case <-time.After(firstWait << uint(i-1)):
 			}
 		}
-		last = attempt()
+		var stop bool
+		stop, last = attempt()
 		if last == nil {
 			return nil
 		}
-		var final *finalError
-		if errors.As(last, &final) {
-			return final.err
+		if stop {
+			return last
 		}
 	}
 	return fmt.Errorf("%s: failed after %d attempts: %w", name, attempts, last)

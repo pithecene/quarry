@@ -88,10 +88,10 @@ func (a *Adapter) Publish(ctx context.Context, event *adapter.RunCompletedEvent)
 		return fmt.Errorf("redis: marshal event: %w", err)
 	}
 
-	return retry.Do(ctx, "redis", a.config.Retries, func() error {
+	return retry.Do(ctx, "redis", a.config.Retries, func() (bool, error) {
 		publishCtx, cancel := context.WithTimeout(ctx, a.config.Timeout)
 		defer cancel()
-		return a.client.Publish(publishCtx, a.config.Channel, body).Err()
+		return false, a.client.Publish(publishCtx, a.config.Channel, body).Err()
 	})
 }
 
