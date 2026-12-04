@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/pithecene/quarry/adapter"
+	"github.com/pithecene/quarry/internal/retry"
 	"github.com/pithecene/quarry/iox"
 )
 
@@ -70,38 +71,16 @@ func (a *Adapter) Publish(ctx context.Context, event *adapter.RunCompletedEvent)
 		return fmt.Errorf("webhook: marshal event: %w", err)
 	}
 
-	var lastErr error
-	// attempts = 1 initial + retries
-	attempts := 1 + a.config.Retries
-
-	for i := range attempts {
-		if err := ctx.Err(); err != nil {
-			return fmt.Errorf("webhook: context canceled: %w", err)
-		}
-
-		// Exponential backoff before retries (not before first attempt)
-		if i > 0 {
-			backoff := time.Duration(1<<uint(i-1)) * 500 * time.Millisecond
-			select {
-			case <-ctx.Done():
-				return fmt.Errorf("webhook: context canceled during backoff: %w", ctx.Err())
-			case <-time.After(backoff):
-			}
-		}
-
-		lastErr = a.doRequest(ctx, body)
-		if lastErr == nil {
-			return nil
-		}
+	return retry.Do(ctx, "webhook", a.config.Retries, func() error {
+		err := a.doRequest(ctx, body)
 
 		// 4xx errors are non-retriable — stop immediately
 		var statusErr *StatusError
-		if errors.As(lastErr, &statusErr) && statusErr.Code >= 400 && statusErr.Code < 500 {
-			return fmt.Errorf("webhook: non-retriable error: %w", lastErr)
+		if errors.As(err, &statusErr) && statusErr.Code >= 400 && statusErr.Code < 500 {
+			return retry.Final(fmt.Errorf("webhook: non-retriable error: %w", err))
 		}
-	}
-
-	return fmt.Errorf("webhook: failed after %d attempts: %w", attempts, lastErr)
+		return err
+	})
 }
 
 // StatusError is returned for non-2xx HTTP responses.
