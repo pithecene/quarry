@@ -228,6 +228,21 @@ Adapters must not:
 Event sink delivery semantics are defined per-sink. See
 [Event Sink Model](#event-sink-model).
 
+### Redis Delivery Budget
+
+The Redis adapter and the Redis Streams sink each take their delivery budget
+from one setting: `--adapter-retries` for the adapter and
+`--event-sink-redis-retries` for the sink. Quarry makes one delivery attempt
+and at most that many more. A value of `0` permits one attempt.
+
+No other setting adds attempts. Quarry accepts a `max_retries` option in a
+Redis URL, and the option changes nothing. The Redis client retries no command
+by itself.
+
+The sink sets the stream key's expiry with one `EXPIRE` command once a batch
+has arrived. Quarry does not retry that command, and it does not write the
+batch again when the command fails.
+
 ---
 
 ## Strategy Surface
