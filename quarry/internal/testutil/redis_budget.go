@@ -90,13 +90,13 @@ func RedisDeliveryBudget[A io.Closer](
 	})
 
 	// The server cancels the delivery before it answers the first attempt, so
-	// no later attempt may reach it. This case counts commands and measures
-	// no time: it does not show that the wait before a retry ends early.
-	t.Run("canceled during backoff", func(t *testing.T) {
+	// no retry may reach it. This case counts commands: it does not show that
+	// the wait before a retry ends early.
+	t.Run("canceled before first retry", func(t *testing.T) {
 		server := NewRefusingRedis(t, command, -1)
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		server.OnFirstRefusal(cancel)
+		server.onFirstRefusal(cancel)
 		if err := deliver(ctx, t, "redis://"+server.Addr, 2); !errors.Is(err, context.Canceled) {
 			t.Fatalf("delivery error = %v, want context.Canceled", err)
 		}

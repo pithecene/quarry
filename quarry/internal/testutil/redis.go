@@ -52,9 +52,9 @@ func NewRefusingRedis(t *testing.T, command string, refusals int) *RefusingRedis
 	return s
 }
 
-// OnFirstRefusal sets f to run once, when the server first refuses a
+// onFirstRefusal sets f to run once, when the server first refuses a
 // command and before it answers that command.
-func (s *RefusingRedis) OnFirstRefusal(f func()) {
+func (s *RefusingRedis) onFirstRefusal(f func()) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.onRefusal = f
@@ -68,7 +68,7 @@ func (s *RefusingRedis) Count(command string) int {
 }
 
 // refuse counts one command and reports whether the server refuses it. With
-// the first refusal it returns the call set by OnFirstRefusal, if any.
+// the first refusal it returns the call set by onFirstRefusal, if any.
 func (s *RefusingRedis) refuse(name string) (refused bool, first func()) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
