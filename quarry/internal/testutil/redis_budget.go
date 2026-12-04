@@ -5,23 +5,32 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 )
 
 // RedisDeliveryBudget checks that a Redis adapter holds delivery to its
 // retry budget: one attempt and at most the configured retries more,
 // whatever the URL's max_retries states. command names the Redis command
-// that carries one delivery. deliver builds the adapter for url with that
-// many retries, makes one delivery, and closes the adapter. after, when it
-// is not nil, checks what else the server received, given whether the
-// delivery arrived.
+// that carries one delivery. open builds the adapter for url with that many
+// retries, closes it when t ends, and returns the call that makes one
+// delivery. after, when it is not nil, checks what else the server received,
+// given whether the delivery arrived.
 func RedisDeliveryBudget(
 	t *testing.T,
 	command string,
-	deliver func(ctx context.Context, url string, retries int) error,
+	open func(t *testing.T, url string, retries int) (func(context.Context) error, error),
 	after func(t *testing.T, server *RefusingRedis, delivered bool),
 ) {
 	t.Helper()
 
+	deliver := func(ctx context.Context, t *testing.T, url string, retries int) error {
+		t.Helper()
+		send, err := open(t, url, retries)
+		if err != nil {
+			t.Fatalf("new: %v", err)
+		}
+		return send(ctx)
+	}
 	check := func(t *testing.T, server *RefusingRedis, want int, delivered bool) {
 		t.Helper()
 		if got := server.Count(command); got != want {
@@ -49,7 +58,7 @@ func RedisDeliveryBudget(
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			server := NewRefusingRedis(t, command, c.refusals)
-			err := deliver(t.Context(), "redis://"+server.Addr+c.query, c.retries)
+			err := deliver(t.Context(), t, "redis://"+server.Addr+c.query, c.retries)
 			if (err != nil) != c.wantErr {
 				t.Fatalf("delivery error = %v, want an error: %t", err, c.wantErr)
 			}
@@ -57,41 +66,51 @@ func RedisDeliveryBudget(
 		})
 	}
 
-	// The option changes nothing, and the adapter still parses it.
+	// The option changes nothing, and the constructor still parses it.
 	t.Run("URL option does not parse", func(t *testing.T) {
 		server := NewRefusingRedis(t, command, 0)
-		err := deliver(t.Context(), "redis://"+server.Addr+"?max_retries=many", 0)
+		_, err := open(t, "redis://"+server.Addr+"?max_retries=many", 0)
 		if err == nil || !strings.Contains(err.Error(), "invalid URL") {
-			t.Fatalf("delivery error = %v, want an invalid URL error", err)
+			t.Fatalf("new error = %v, want an invalid URL error", err)
 		}
-		check(t, server, 0, false)
 	})
 
 	t.Run("canceled before delivery", func(t *testing.T) {
 		server := NewRefusingRedis(t, command, 0)
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
-		if err := deliver(ctx, "redis://"+server.Addr, 2); !errors.Is(err, context.Canceled) {
+		if err := deliver(ctx, t, "redis://"+server.Addr, 2); !errors.Is(err, context.Canceled) {
 			t.Fatalf("delivery error = %v, want context.Canceled", err)
 		}
 		check(t, server, 0, false)
 	})
 
+	// The adapters wait 500ms before their first retry. The cancellation
+	// follows the first refusal by a moment, so it arrives inside that wait,
+	// and the delivery must return well before the wait would have ended.
 	t.Run("canceled during backoff", func(t *testing.T) {
+		const (
+			intoBackoff = 50 * time.Millisecond
+			prompt      = 300 * time.Millisecond
+		)
 		server := NewRefusingRedis(t, command, -1)
-		// The adapter waits before its first retry, and the cancellation
-		// arrives as soon as the server has refused the first attempt.
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
+		canceled := make(chan time.Time, 1)
 		go func() {
 			select {
 			case <-server.Refused:
+				time.Sleep(intoBackoff)
+				canceled <- time.Now()
 				cancel()
 			case <-ctx.Done():
 			}
 		}()
-		if err := deliver(ctx, "redis://"+server.Addr, 2); !errors.Is(err, context.Canceled) {
+		if err := deliver(ctx, t, "redis://"+server.Addr, 2); !errors.Is(err, context.Canceled) {
 			t.Fatalf("delivery error = %v, want context.Canceled", err)
+		}
+		if took := time.Since(<-canceled); took > prompt {
+			t.Errorf("delivery returned %v after the cancellation, want at most %v", took, prompt)
 		}
 		check(t, server, 1, false)
 	})

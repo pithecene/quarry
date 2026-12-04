@@ -514,13 +514,13 @@ func TestWriteEvents_StreamEntryFields(t *testing.T) {
 func TestWriteEvents_DeliveryBudget(t *testing.T) {
 	t.Parallel()
 
-	write := func(ctx context.Context, url string, retries int) error {
+	open := func(t *testing.T, url string, retries int) (func(context.Context) error, error) {
 		s, err := New(Config{URL: url, Retries: retries, Timeout: 5 * time.Second})
 		if err != nil {
-			return err
+			return nil, err
 		}
-		defer iox.DiscardClose(s)
-		return s.WriteEvents(ctx, testEvents()[:1])
+		t.Cleanup(func() { iox.DiscardClose(s) })
+		return func(ctx context.Context) error { return s.WriteEvents(ctx, testEvents()[:1]) }, nil
 	}
 	// The key's expiry follows a delivered batch alone, in one command.
 	expiry := func(t *testing.T, server *testutil.RefusingRedis, delivered bool) {
@@ -533,7 +533,7 @@ func TestWriteEvents_DeliveryBudget(t *testing.T) {
 			t.Errorf("EXPIRE commands = %d, want %d", got, want)
 		}
 	}
-	testutil.RedisDeliveryBudget(t, "XADD", write, expiry)
+	testutil.RedisDeliveryBudget(t, "XADD", open, expiry)
 }
 
 // The key's expiry is one best-effort command: a failure neither repeats it
@@ -548,13 +548,16 @@ func TestWriteEvents_ExpiryFailureIsNotRetried(t *testing.T) {
 	}
 	defer iox.DiscardClose(s)
 
-	if err := s.WriteEvents(t.Context(), testEvents()[:1]); err != nil {
-		t.Fatalf("write: %v", err)
-	}
-	if got := server.Count("XADD"); got != 1 {
-		t.Errorf("XADD commands = %d, want 1", got)
-	}
-	if got := server.Count("EXPIRE"); got != 1 {
-		t.Errorf("EXPIRE commands = %d, want 1", got)
+	// The second batch finds the one attempt already made.
+	for batch := 1; batch <= 2; batch++ {
+		if err := s.WriteEvents(t.Context(), testEvents()[:1]); err != nil {
+			t.Fatalf("write %d: %v", batch, err)
+		}
+		if got := server.Count("XADD"); got != batch {
+			t.Errorf("XADD commands after batch %d = %d, want %d", batch, got, batch)
+		}
+		if got := server.Count("EXPIRE"); got != 1 {
+			t.Errorf("EXPIRE commands after batch %d = %d, want 1", batch, got)
+		}
 	}
 }

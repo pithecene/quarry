@@ -15,7 +15,7 @@ and Quarry adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Upgrade Notes
 
-- **Redis delivery retries**: on an error that the Redis client used to retry, such as a server that is still loading its dataset, Quarry now makes fewer attempts than before. Raise `--adapter-retries` or `--event-sink-redis-retries` when a deployment relied on the extra attempts. Quarry still accepts a `max_retries` option in a Redis URL, and the option no longer changes the count. The sink sets its stream key's expiry with one attempt.
+- **Redis delivery retries**: on an error that the Redis client used to retry, such as a server that is still loading its dataset, Quarry now makes fewer attempts than before. Raise `--adapter-retries` or `--event-sink-redis-retries` when a deployment relied on the extra attempts. Quarry still accepts a `max_retries` option in a Redis URL, and the option no longer changes the count. When expiry is enabled, the sink attempts its stream key's expiry once and does not retry a failed attempt.
 
 ---
 
