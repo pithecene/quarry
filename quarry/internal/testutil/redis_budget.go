@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"testing"
-	"time"
 )
 
 // RedisDeliveryBudget checks that a Redis adapter holds delivery to its
@@ -14,9 +13,6 @@ import (
 // many retries, makes one delivery, and closes the adapter. after, when it
 // is not nil, checks what else the server received, given whether the
 // delivery arrived.
-//
-// The adapters wait 500ms before their first retry, and the case that
-// cancels during backoff depends on that wait.
 func RedisDeliveryBudget(
 	t *testing.T,
 	command string,
@@ -72,11 +68,19 @@ func RedisDeliveryBudget(
 
 	t.Run("canceled during backoff", func(t *testing.T) {
 		server := NewRefusingRedis(t, command, -1)
-		// This deadline falls inside the wait before the first retry.
-		ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
+		// The adapter waits before its first retry, and the cancellation
+		// arrives as soon as the server has refused the first attempt.
+		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		if err := deliver(ctx, "redis://"+server.Addr, 2); !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("delivery error = %v, want context.DeadlineExceeded", err)
+		go func() {
+			select {
+			case <-server.Refused:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+		if err := deliver(ctx, "redis://"+server.Addr, 2); !errors.Is(err, context.Canceled) {
+			t.Fatalf("delivery error = %v, want context.Canceled", err)
 		}
 		check(t, server, 1, false)
 	})

@@ -3,6 +3,7 @@ package redisstream
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -217,9 +218,14 @@ func TestNew_RequiresURL(t *testing.T) {
 func TestNew_InvalidURL(t *testing.T) {
 	t.Parallel()
 
-	_, err := New(Config{URL: "not-a-redis-url"})
-	if err == nil {
-		t.Fatal("expected error for invalid URL")
+	// A max_retries option changes nothing, and New still parses it.
+	for _, url := range []string{"not-a-redis-url", "redis://127.0.0.1:6379?max_retries=many"} {
+		t.Run(url, func(t *testing.T) {
+			_, err := New(Config{URL: url})
+			if err == nil || !strings.Contains(err.Error(), "invalid URL") {
+				t.Fatalf("new error = %v, want an invalid URL error", err)
+			}
+		})
 	}
 }
 
@@ -534,4 +540,27 @@ func TestWriteEvents_DeliveryBudget(t *testing.T) {
 		}
 	}
 	testutil.RedisDeliveryBudget(t, "XADD", write, expiry)
+}
+
+// The key's expiry is one best-effort command: a failure neither repeats it
+// nor writes the delivered batch again.
+func TestWriteEvents_ExpiryFailureIsNotRetried(t *testing.T) {
+	t.Parallel()
+
+	server := testutil.NewRefusingRedis(t, "EXPIRE", -1)
+	s, err := New(Config{URL: "redis://" + server.Addr, Retries: 2, Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("new: %v", err)
+	}
+	defer iox.DiscardClose(s)
+
+	if err := s.WriteEvents(t.Context(), testEvents()[:1]); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if got := server.Count("XADD"); got != 1 {
+		t.Errorf("XADD commands = %d, want 1", got)
+	}
+	if got := server.Count("EXPIRE"); got != 1 {
+		t.Errorf("EXPIRE commands = %d, want 1", got)
+	}
 }

@@ -239,9 +239,10 @@ No other setting adds attempts. Quarry accepts a `max_retries` option in a
 Redis URL, and the option changes nothing. The Redis client retries no command
 by itself.
 
-The sink sets the stream key's expiry with one `EXPIRE` command once a batch
-has arrived. Quarry does not retry that command, and it does not write the
-batch again when the command fails.
+When expiry is enabled, the sink attempts one `EXPIRE` command for the stream
+key after its first delivered batch. Quarry does not retry that command, and it
+does not write the batch again when the command fails, so the key may then
+hold no expiry.
 
 ---
 
