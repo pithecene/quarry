@@ -15,14 +15,14 @@ import (
 type RefusingRedis struct {
 	// Addr is the server's host and port.
 	Addr string
-	// Refused closes when the server first refuses a command.
-	Refused <-chan struct{}
 
 	command string
 
 	mu       sync.Mutex
 	refusals int
 	counts   map[string]int
+	// onRefusal runs once, before the server answers its first refusal.
+	onRefusal func()
 }
 
 // NewRefusingRedis starts a server that refuses the first refusals commands
@@ -32,24 +32,32 @@ type RefusingRedis struct {
 func NewRefusingRedis(t *testing.T, command string, refusals int) *RefusingRedis {
 	t.Helper()
 	mr := miniredis.RunT(t)
-	refused := make(chan struct{})
 	s := &RefusingRedis{
 		Addr:     mr.Addr(),
-		Refused:  refused,
 		command:  strings.ToUpper(command),
 		refusals: refusals,
 		counts:   make(map[string]int),
 	}
-	var first sync.Once
 	mr.Server().SetPreHook(func(peer *server.Peer, name string, _ ...string) bool {
-		if !s.refuse(strings.ToUpper(name)) {
+		refused, first := s.refuse(strings.ToUpper(name))
+		if !refused {
 			return false
 		}
+		if first != nil {
+			first()
+		}
 		peer.WriteError("LOADING Redis is loading the dataset in memory")
-		first.Do(func() { close(refused) })
 		return true
 	})
 	return s
+}
+
+// OnFirstRefusal sets f to run once, when the server first refuses a
+// command and before it answers that command.
+func (s *RefusingRedis) OnFirstRefusal(f func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onRefusal = f
 }
 
 // Count returns how many commands named command the server has received.
@@ -59,16 +67,18 @@ func (s *RefusingRedis) Count(command string) int {
 	return s.counts[strings.ToUpper(command)]
 }
 
-// refuse counts one command and reports whether the server refuses it.
-func (s *RefusingRedis) refuse(name string) bool {
+// refuse counts one command and reports whether the server refuses it. With
+// the first refusal it returns the call set by OnFirstRefusal, if any.
+func (s *RefusingRedis) refuse(name string) (refused bool, first func()) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.counts[name]++
 	if name != s.command || s.refusals == 0 {
-		return false
+		return false, nil
 	}
 	if s.refusals > 0 {
 		s.refusals--
 	}
-	return true
+	first, s.onRefusal = s.onRefusal, nil
+	return true, first
 }
