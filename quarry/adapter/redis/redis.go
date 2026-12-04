@@ -14,6 +14,7 @@ import (
 	goredis "github.com/redis/go-redis/v9"
 
 	"github.com/pithecene/quarry/adapter"
+	"github.com/pithecene/quarry/internal/retry"
 )
 
 // DefaultChannel is the default pub/sub channel name.
@@ -87,35 +88,11 @@ func (a *Adapter) Publish(ctx context.Context, event *adapter.RunCompletedEvent)
 		return fmt.Errorf("redis: marshal event: %w", err)
 	}
 
-	var lastErr error
-	// attempts = 1 initial + retries
-	attempts := 1 + a.config.Retries
-
-	for i := range attempts {
-		if err := ctx.Err(); err != nil {
-			return fmt.Errorf("redis: context canceled: %w", err)
-		}
-
-		// Exponential backoff before retries (not before first attempt)
-		if i > 0 {
-			backoff := time.Duration(1<<uint(i-1)) * 500 * time.Millisecond
-			select {
-			case <-ctx.Done():
-				return fmt.Errorf("redis: context canceled during backoff: %w", ctx.Err())
-			case <-time.After(backoff):
-			}
-		}
-
+	return retry.Do(ctx, "redis", a.config.Retries, func() (bool, error) {
 		publishCtx, cancel := context.WithTimeout(ctx, a.config.Timeout)
-		lastErr = a.client.Publish(publishCtx, a.config.Channel, body).Err()
-		cancel()
-
-		if lastErr == nil {
-			return nil
-		}
-	}
-
-	return fmt.Errorf("redis: failed after %d attempts: %w", attempts, lastErr)
+		defer cancel()
+		return false, a.client.Publish(publishCtx, a.config.Channel, body).Err()
+	})
 }
 
 // Close releases adapter resources.

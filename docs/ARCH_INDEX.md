@@ -196,6 +196,10 @@ Go module root. Contains runtime, CLI, and core types.
 - `adapter/redisstream/` — Redis Streams event sink for real-time event publishing during runs
 - `adapter/webhook/` — HTTP POST adapter with retryable and non-retriable error handling
 
+### quarry/internal/retry/
+
+- `internal/retry/` — the attempt schedule that the adapters share: attempt count, wait between attempts, and cancellation
+
 ### quarry/internal/testutil/
 
 - `internal/testutil/` — test helpers internal to the module: `Serial` declares a test that must run serially

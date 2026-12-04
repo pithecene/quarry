@@ -16,6 +16,7 @@ import (
 
 	goredis "github.com/redis/go-redis/v9"
 
+	"github.com/pithecene/quarry/internal/retry"
 	"github.com/pithecene/quarry/policy"
 	"github.com/pithecene/quarry/types"
 )
@@ -115,34 +116,16 @@ func (s *Sink) WriteEvents(ctx context.Context, events []*types.EventEnvelope) e
 		return nil
 	}
 
-	var lastErr error
-	attempts := 1 + s.config.Retries
-
-	for i := range attempts {
-		if err := ctx.Err(); err != nil {
-			return fmt.Errorf("redis stream: context canceled: %w", err)
-		}
-
-		if i > 0 {
-			backoff := time.Duration(1<<uint(i-1)) * 500 * time.Millisecond
-			select {
-			case <-ctx.Done():
-				return fmt.Errorf("redis stream: context canceled during backoff: %w", ctx.Err())
-			case <-time.After(backoff):
-			}
-		}
-
+	err := retry.Do(ctx, "redis stream", s.config.Retries, func() (bool, error) {
 		writeCtx, cancel := context.WithTimeout(ctx, s.config.Timeout)
-		lastErr = s.xaddBatch(writeCtx, events)
-		cancel()
-
-		if lastErr == nil {
-			s.applyTTLOnce(ctx)
-			return nil
-		}
+		defer cancel()
+		return false, s.xaddBatch(writeCtx, events)
+	})
+	if err != nil {
+		return err
 	}
-
-	return fmt.Errorf("redis stream: failed after %d attempts: %w", attempts, lastErr)
+	s.applyTTLOnce(ctx)
+	return nil
 }
 
 // xaddBatch pipelines XADD commands for the event batch.
