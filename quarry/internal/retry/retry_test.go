@@ -53,6 +53,9 @@ func TestDo_AttemptsAndWaits(t *testing.T) {
 				if !slices.Equal(starts, tc.starts) {
 					t.Errorf("attempts started at %v, want %v", starts, tc.starts)
 				}
+				if elapsed, want := time.Since(begin), tc.starts[len(tc.starts)-1]; elapsed != want {
+					t.Errorf("Do returned after %v, want %v with no wait after the last attempt", elapsed, want)
+				}
 				if tc.message == "" {
 					if err != nil {
 						t.Errorf("Do = %v, want nil", err)
@@ -68,7 +71,7 @@ func TestDo_AttemptsAndWaits(t *testing.T) {
 }
 
 // An attempt that fails with stop set ends the delivery at once. Do returns
-// its error with no name before it, and no later attempt starts.
+// its error unwrapped, and no later attempt starts.
 func TestDo_StopEndsTheDelivery(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
@@ -78,8 +81,10 @@ func TestDo_StopEndsTheDelivery(t *testing.T) {
 			attempts++
 			return true, refusal(attempts)
 		})
-		if !errors.Is(err, refusal(1)) || err.Error() != "refusal 1" {
-			t.Errorf("Do = %v, want the first attempt's error as it is", err)
+		// The reverse comparison holds only for the value itself: a wrapper
+		// around it would match in the first direction alone.
+		if !errors.Is(err, refusal(1)) || !errors.Is(refusal(1), err) {
+			t.Errorf("Do = %#v, want the first attempt's error as it is", err)
 		}
 		if attempts != 1 {
 			t.Errorf("attempts = %d, want 1", attempts)
