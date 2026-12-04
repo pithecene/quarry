@@ -3,33 +3,38 @@ package testutil
 import (
 	"context"
 	"errors"
+	"io"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/pithecene/quarry/iox"
 )
 
 // RedisDeliveryBudget checks that a Redis adapter holds delivery to its
 // retry budget: one attempt and at most the configured retries more,
 // whatever the URL's max_retries states. command names the Redis command
 // that carries one delivery. open builds the adapter for url with that many
-// retries, closes it when t ends, and returns the call that makes one
-// delivery. after, when it is not nil, checks what else the server received,
-// given whether the delivery arrived.
-func RedisDeliveryBudget(
+// retries, and send makes one delivery through it. after, when it is not
+// nil, checks what else the server received, given whether the delivery
+// arrived.
+func RedisDeliveryBudget[A io.Closer](
 	t *testing.T,
 	command string,
-	open func(t *testing.T, url string, retries int) (func(context.Context) error, error),
+	open func(url string, retries int) (A, error),
+	send func(ctx context.Context, adapter A) error,
 	after func(t *testing.T, server *RefusingRedis, delivered bool),
 ) {
 	t.Helper()
 
 	deliver := func(ctx context.Context, t *testing.T, url string, retries int) error {
 		t.Helper()
-		send, err := open(t, url, retries)
+		adapter, err := open(url, retries)
 		if err != nil {
 			t.Fatalf("new: %v", err)
 		}
-		return send(ctx)
+		defer iox.DiscardClose(adapter)
+		return send(ctx, adapter)
 	}
 	check := func(t *testing.T, server *RefusingRedis, want int, delivered bool) {
 		t.Helper()
@@ -69,7 +74,7 @@ func RedisDeliveryBudget(
 	// The option changes nothing, and the constructor still parses it.
 	t.Run("URL option does not parse", func(t *testing.T) {
 		server := NewRefusingRedis(t, command, 0)
-		_, err := open(t, "redis://"+server.Addr+"?max_retries=many", 0)
+		_, err := open("redis://"+server.Addr+"?max_retries=many", 0)
 		if err == nil || !strings.Contains(err.Error(), "invalid URL") {
 			t.Fatalf("new error = %v, want an invalid URL error", err)
 		}

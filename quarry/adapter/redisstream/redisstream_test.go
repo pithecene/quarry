@@ -514,14 +514,10 @@ func TestWriteEvents_StreamEntryFields(t *testing.T) {
 func TestWriteEvents_DeliveryBudget(t *testing.T) {
 	t.Parallel()
 
-	open := func(t *testing.T, url string, retries int) (func(context.Context) error, error) {
-		s, err := New(Config{URL: url, Retries: retries, Timeout: 5 * time.Second})
-		if err != nil {
-			return nil, err
-		}
-		t.Cleanup(func() { iox.DiscardClose(s) })
-		return func(ctx context.Context) error { return s.WriteEvents(ctx, testEvents()[:1]) }, nil
+	sink := func(url string, retries int) (*Sink, error) {
+		return New(Config{URL: url, Retries: retries, Timeout: 5 * time.Second})
 	}
+	oneEvent := func(ctx context.Context, s *Sink) error { return s.WriteEvents(ctx, testEvents()[:1]) }
 	// The key's expiry follows a delivered batch alone, in one command.
 	expiry := func(t *testing.T, server *testutil.RefusingRedis, delivered bool) {
 		t.Helper()
@@ -533,7 +529,7 @@ func TestWriteEvents_DeliveryBudget(t *testing.T) {
 			t.Errorf("EXPIRE commands = %d, want %d", got, want)
 		}
 	}
-	testutil.RedisDeliveryBudget(t, "XADD", open, expiry)
+	testutil.RedisDeliveryBudget(t, "XADD", sink, oneEvent, expiry)
 }
 
 // The key's expiry is one best-effort command: a failure neither repeats it

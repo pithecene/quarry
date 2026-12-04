@@ -283,13 +283,9 @@ func TestClose_ClosesConnection(t *testing.T) {
 func TestPublish_DeliveryBudget(t *testing.T) {
 	t.Parallel()
 
-	open := func(t *testing.T, url string, retries int) (func(context.Context) error, error) {
-		a, err := New(Config{URL: url, Retries: retries, Timeout: 5 * time.Second})
-		if err != nil {
-			return nil, err
-		}
-		t.Cleanup(func() { iox.DiscardClose(a) })
-		return func(ctx context.Context) error { return a.Publish(ctx, testEvent()) }, nil
+	open := func(url string, retries int) (*Adapter, error) {
+		return New(Config{URL: url, Retries: retries, Timeout: 5 * time.Second})
 	}
-	testutil.RedisDeliveryBudget(t, "PUBLISH", open, nil)
+	publish := func(ctx context.Context, a *Adapter) error { return a.Publish(ctx, testEvent()) }
+	testutil.RedisDeliveryBudget(t, "PUBLISH", open, publish, nil)
 }
