@@ -8,6 +8,7 @@ import (
 
 	"github.com/alicebob/miniredis/v2"
 
+	"github.com/pithecene/quarry/internal/testutil"
 	"github.com/pithecene/quarry/iox"
 	"github.com/pithecene/quarry/types"
 )
@@ -504,5 +505,55 @@ func TestWriteEvents_StreamEntryFields(t *testing.T) {
 	}
 	if payload["item_type"] != "product" {
 		t.Errorf("payload item_type: got %v, want product", payload["item_type"])
+	}
+}
+
+// Config.Retries is the whole delivery budget: one batch, plus at most
+// Retries more. The client library adds no retries of its own, whatever the
+// URL states. Each batch holds one event, so one XADD is one attempt.
+func TestWriteEvents_DeliveryBudget(t *testing.T) {
+	t.Parallel()
+
+	sink := func(url string, retries int) (*Sink, error) {
+		return New(Config{URL: url, Retries: retries, Timeout: 5 * time.Second})
+	}
+	oneEvent := func(ctx context.Context, s *Sink) error { return s.WriteEvents(ctx, testEvents()[:1]) }
+	// The key's expiry follows a delivered batch alone, in one command.
+	expiry := func(t *testing.T, server *testutil.RefusingRedis, delivered bool) {
+		t.Helper()
+		want := 0
+		if delivered {
+			want = 1
+		}
+		if got := server.Count("EXPIRE"); got != want {
+			t.Errorf("EXPIRE commands = %d, want %d", got, want)
+		}
+	}
+	testutil.RedisDeliveryBudget(t, "XADD", sink, oneEvent, expiry)
+}
+
+// The key's expiry is one best-effort command: a failure neither repeats it
+// nor writes the delivered batch again.
+func TestWriteEvents_ExpiryFailureIsNotRetried(t *testing.T) {
+	t.Parallel()
+
+	server := testutil.NewRefusingRedis(t, "EXPIRE", -1)
+	s, err := New(Config{URL: "redis://" + server.Addr, Retries: 2, Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("new: %v", err)
+	}
+	defer iox.DiscardClose(s)
+
+	// The second batch finds the one attempt already made.
+	for batch := 1; batch <= 2; batch++ {
+		if err := s.WriteEvents(t.Context(), testEvents()[:1]); err != nil {
+			t.Fatalf("write %d: %v", batch, err)
+		}
+		if got := server.Count("XADD"); got != batch {
+			t.Errorf("XADD commands after batch %d = %d, want %d", batch, got, batch)
+		}
+		if got := server.Count("EXPIRE"); got != 1 {
+			t.Errorf("EXPIRE commands after batch %d = %d, want 1", batch, got)
+		}
 	}
 }

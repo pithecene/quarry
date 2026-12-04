@@ -9,6 +9,7 @@ import (
 	"github.com/alicebob/miniredis/v2"
 
 	"github.com/pithecene/quarry/adapter"
+	"github.com/pithecene/quarry/internal/testutil"
 	"github.com/pithecene/quarry/iox"
 )
 
@@ -274,4 +275,17 @@ func TestClose_ClosesConnection(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error after close")
 	}
+}
+
+// Config.Retries is the whole delivery budget: one PUBLISH, plus at most
+// Retries more. The client library adds no retries of its own, whatever the
+// URL states.
+func TestPublish_DeliveryBudget(t *testing.T) {
+	t.Parallel()
+
+	open := func(url string, retries int) (*Adapter, error) {
+		return New(Config{URL: url, Retries: retries, Timeout: 5 * time.Second})
+	}
+	publish := func(ctx context.Context, a *Adapter) error { return a.Publish(ctx, testEvent()) }
+	testutil.RedisDeliveryBudget(t, "PUBLISH", open, publish, nil)
 }

@@ -9,6 +9,14 @@ and Quarry adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Fixed
+
+- **Redis delivery stays within its retry budget**: the Redis adapter and the Redis Streams sink now make one delivery attempt and at most `--adapter-retries` or `--event-sink-redis-retries` more. Earlier, the Redis client added three retries of its own to every attempt, or as many as a `max_retries` option in the URL stated. A sink with `--event-sink-redis-retries 2` could then send one batch 12 times where the setting allows 3, and an adapter with `--adapter-retries 0` could publish 4 times.
+
+### Upgrade Notes
+
+- **Redis delivery retries**: on an error that the Redis client used to retry, such as a server that is still loading its dataset, Quarry now makes fewer attempts than before. Raise `--adapter-retries` or `--event-sink-redis-retries` when a deployment relied on the extra attempts. Quarry still accepts a `max_retries` option in a Redis URL, and the option no longer changes the count. A sink that sets an expiry on its stream key attempts it once and does not retry a failed attempt.
+
 ---
 
 ## [0.22.0] - 2026-12-01

@@ -34,7 +34,9 @@ type Config struct {
 	Channel string
 	// Timeout is the per-publish timeout (default 5s).
 	Timeout time.Duration
-	// Retries is the number of retry attempts on failure (default 3).
+	// Retries is the number of retry attempts on failure (default 3). An
+	// event is published once and at most Retries more times. A max_retries
+	// option in URL adds none.
 	Retries int
 }
 
@@ -65,6 +67,11 @@ func New(cfg Config) (*Adapter, error) {
 	if cfg.Retries < 0 {
 		return nil, fmt.Errorf("retries must be >= 0, got %d", cfg.Retries)
 	}
+
+	// Config.Retries is the whole delivery budget. The client would add
+	// retries of its own for each command, by default or from the URL's
+	// max_retries, and -1 is the value that turns them off.
+	opts.MaxRetries = -1
 
 	return &Adapter{
 		config: cfg,
