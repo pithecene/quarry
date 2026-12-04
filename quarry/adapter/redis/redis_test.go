@@ -3,7 +3,6 @@ package redis
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"testing"
 	"time"
 
@@ -284,79 +283,13 @@ func TestClose_ClosesConnection(t *testing.T) {
 func TestPublish_DeliveryBudget(t *testing.T) {
 	t.Parallel()
 
-	for _, c := range []struct {
-		name     string
-		query    string
-		retries  int
-		refusals int
-		want     int
-		wantErr  bool
-	}{
-		{name: "no retries", retries: 0, refusals: -1, want: 1, wantErr: true},
-		{name: "two retries, persistent error", retries: 2, refusals: -1, want: 3, wantErr: true},
-		{name: "two retries, transient error", retries: 2, refusals: 2, want: 3},
-		{name: "URL asks for more retries", query: "?max_retries=5", retries: 0, refusals: -1, want: 1, wantErr: true},
-		{name: "URL asks for the library default", query: "?max_retries=0", retries: 0, refusals: -1, want: 1, wantErr: true},
-		{name: "URL disables library retries", query: "?max_retries=-1", retries: 2, refusals: -1, want: 3, wantErr: true},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			t.Parallel()
-
-			server := testutil.NewRefusingRedis(t, "PUBLISH", c.refusals)
-			a, err := New(Config{URL: "redis://" + server.Addr + c.query, Retries: c.retries, Timeout: 5 * time.Second})
-			if err != nil {
-				t.Fatalf("new: %v", err)
-			}
-			defer iox.DiscardClose(a)
-
-			err = a.Publish(t.Context(), testEvent())
-			if (err != nil) != c.wantErr {
-				t.Fatalf("publish error = %v, want an error: %t", err, c.wantErr)
-			}
-			if got := server.Count("PUBLISH"); got != c.want {
-				t.Errorf("PUBLISH commands = %d, want %d", got, c.want)
-			}
-		})
+	publish := func(ctx context.Context, url string, retries int) error {
+		a, err := New(Config{URL: url, Retries: retries, Timeout: 5 * time.Second})
+		if err != nil {
+			return err
+		}
+		defer iox.DiscardClose(a)
+		return a.Publish(ctx, testEvent())
 	}
-}
-
-func TestPublish_CanceledBeforeDelivery(t *testing.T) {
-	t.Parallel()
-
-	server := testutil.NewRefusingRedis(t, "PUBLISH", 0)
-	a, err := New(Config{URL: "redis://" + server.Addr, Retries: 2, Timeout: 5 * time.Second})
-	if err != nil {
-		t.Fatalf("new: %v", err)
-	}
-	defer iox.DiscardClose(a)
-
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	if err := a.Publish(ctx, testEvent()); !errors.Is(err, context.Canceled) {
-		t.Fatalf("publish error = %v, want context.Canceled", err)
-	}
-	if got := server.Count("PUBLISH"); got != 0 {
-		t.Errorf("PUBLISH commands = %d, want 0", got)
-	}
-}
-
-func TestPublish_CanceledDuringBackoff(t *testing.T) {
-	t.Parallel()
-
-	server := testutil.NewRefusingRedis(t, "PUBLISH", -1)
-	a, err := New(Config{URL: "redis://" + server.Addr, Retries: 2, Timeout: 5 * time.Second})
-	if err != nil {
-		t.Fatalf("new: %v", err)
-	}
-	defer iox.DiscardClose(a)
-
-	// The first backoff lasts 500ms, so this deadline falls inside it.
-	ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
-	defer cancel()
-	if err := a.Publish(ctx, testEvent()); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("publish error = %v, want context.DeadlineExceeded", err)
-	}
-	if got := server.Count("PUBLISH"); got != 1 {
-		t.Errorf("PUBLISH commands = %d, want 1", got)
-	}
+	testutil.RedisDeliveryBudget(t, "PUBLISH", publish, nil)
 }

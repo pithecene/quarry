@@ -3,7 +3,6 @@ package redisstream
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"testing"
 	"time"
 
@@ -515,87 +514,24 @@ func TestWriteEvents_StreamEntryFields(t *testing.T) {
 func TestWriteEvents_DeliveryBudget(t *testing.T) {
 	t.Parallel()
 
-	for _, c := range []struct {
-		name     string
-		query    string
-		retries  int
-		refusals int
-		want     int
-		wantErr  bool
-	}{
-		{name: "no retries", retries: 0, refusals: -1, want: 1, wantErr: true},
-		{name: "two retries, persistent error", retries: 2, refusals: -1, want: 3, wantErr: true},
-		{name: "two retries, transient error", retries: 2, refusals: 2, want: 3},
-		{name: "URL asks for more retries", query: "?max_retries=5", retries: 0, refusals: -1, want: 1, wantErr: true},
-		{name: "URL asks for the library default", query: "?max_retries=0", retries: 0, refusals: -1, want: 1, wantErr: true},
-		{name: "URL disables library retries", query: "?max_retries=-1", retries: 2, refusals: -1, want: 3, wantErr: true},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			t.Parallel()
-
-			server := testutil.NewRefusingRedis(t, "XADD", c.refusals)
-			s, err := New(Config{URL: "redis://" + server.Addr + c.query, Retries: c.retries, Timeout: 5 * time.Second})
-			if err != nil {
-				t.Fatalf("new: %v", err)
-			}
-			defer iox.DiscardClose(s)
-
-			err = s.WriteEvents(t.Context(), testEvents()[:1])
-			if (err != nil) != c.wantErr {
-				t.Fatalf("write error = %v, want an error: %t", err, c.wantErr)
-			}
-			if got := server.Count("XADD"); got != c.want {
-				t.Errorf("XADD commands = %d, want %d", got, c.want)
-			}
-			// The key's expiry follows a delivered batch alone, once.
-			wantExpire := 1
-			if c.wantErr {
-				wantExpire = 0
-			}
-			if got := server.Count("EXPIRE"); got != wantExpire {
-				t.Errorf("EXPIRE commands = %d, want %d", got, wantExpire)
-			}
-		})
+	write := func(ctx context.Context, url string, retries int) error {
+		s, err := New(Config{URL: url, Retries: retries, Timeout: 5 * time.Second})
+		if err != nil {
+			return err
+		}
+		defer iox.DiscardClose(s)
+		return s.WriteEvents(ctx, testEvents()[:1])
 	}
-}
-
-func TestWriteEvents_CanceledBeforeDelivery(t *testing.T) {
-	t.Parallel()
-
-	server := testutil.NewRefusingRedis(t, "XADD", 0)
-	s, err := New(Config{URL: "redis://" + server.Addr, Retries: 2, Timeout: 5 * time.Second})
-	if err != nil {
-		t.Fatalf("new: %v", err)
+	// The key's expiry follows a delivered batch alone, in one command.
+	expiry := func(t *testing.T, server *testutil.RefusingRedis, delivered bool) {
+		t.Helper()
+		want := 0
+		if delivered {
+			want = 1
+		}
+		if got := server.Count("EXPIRE"); got != want {
+			t.Errorf("EXPIRE commands = %d, want %d", got, want)
+		}
 	}
-	defer iox.DiscardClose(s)
-
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	if err := s.WriteEvents(ctx, testEvents()[:1]); !errors.Is(err, context.Canceled) {
-		t.Fatalf("write error = %v, want context.Canceled", err)
-	}
-	if got := server.Count("XADD"); got != 0 {
-		t.Errorf("XADD commands = %d, want 0", got)
-	}
-}
-
-func TestWriteEvents_CanceledDuringBackoff(t *testing.T) {
-	t.Parallel()
-
-	server := testutil.NewRefusingRedis(t, "XADD", -1)
-	s, err := New(Config{URL: "redis://" + server.Addr, Retries: 2, Timeout: 5 * time.Second})
-	if err != nil {
-		t.Fatalf("new: %v", err)
-	}
-	defer iox.DiscardClose(s)
-
-	// The first backoff lasts 500ms, so this deadline falls inside it.
-	ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
-	defer cancel()
-	if err := s.WriteEvents(ctx, testEvents()[:1]); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("write error = %v, want context.DeadlineExceeded", err)
-	}
-	if got := server.Count("XADD"); got != 1 {
-		t.Errorf("XADD commands = %d, want 1", got)
-	}
+	testutil.RedisDeliveryBudget(t, "XADD", write, expiry)
 }
