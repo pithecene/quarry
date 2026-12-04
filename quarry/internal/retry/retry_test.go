@@ -39,18 +39,22 @@ func TestDo_WaitsDoubleAndTheLastErrorReturns(t *testing.T) {
 	})
 }
 
-// An attempt that fails with stop set ends the delivery, and Do returns its
-// error unwrapped: the reverse comparison holds only for the value itself.
+// An attempt that fails with stop set ends the delivery with no wait, and Do
+// returns its error unwrapped: the reverse comparison holds only for the
+// value itself.
 func TestDo_StopReturnsTheAttemptsError(t *testing.T) {
 	t.Parallel()
-	attempts := 0
-	err := retry.Do(t.Context(), "test", 3, func() (bool, error) {
-		attempts++
-		return true, refusal(attempts)
+	synctest.Test(t, func(t *testing.T) {
+		begin := time.Now()
+		attempts := 0
+		err := retry.Do(t.Context(), "test", 3, func() (bool, error) {
+			attempts++
+			return true, refusal(attempts)
+		})
+		if attempts != 1 || time.Since(begin) != 0 || !errors.Is(err, refusal(1)) || !errors.Is(refusal(1), err) {
+			t.Errorf("Do = %#v after %d attempts and %v, want the first attempt's error as it is, at once", err, attempts, time.Since(begin))
+		}
 	})
-	if attempts != 1 || !errors.Is(err, refusal(1)) || !errors.Is(refusal(1), err) {
-		t.Errorf("Do = %#v after %d attempts, want the first attempt's error as it is", err, attempts)
-	}
 }
 
 // The cancellation arrives while Do waits before its first retry: Wait
@@ -71,6 +75,9 @@ func TestDo_CanceledDuringTheWait(t *testing.T) {
 			})
 		}()
 		synctest.Wait()
+		if len(done) != 0 {
+			t.Fatal("Do returned before the cancellation")
+		}
 		cancel()
 		synctest.Wait()
 		select {
