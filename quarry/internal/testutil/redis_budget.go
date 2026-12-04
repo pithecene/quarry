@@ -3,6 +3,7 @@ package testutil
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -55,6 +56,16 @@ func RedisDeliveryBudget(
 			check(t, server, c.want, !c.wantErr)
 		})
 	}
+
+	// The option changes nothing, and the adapter still parses it.
+	t.Run("URL option does not parse", func(t *testing.T) {
+		server := NewRefusingRedis(t, command, 0)
+		err := deliver(t.Context(), "redis://"+server.Addr+"?max_retries=many", 0)
+		if err == nil || !strings.Contains(err.Error(), "invalid URL") {
+			t.Fatalf("delivery error = %v, want an invalid URL error", err)
+		}
+		check(t, server, 0, false)
+	})
 
 	t.Run("canceled before delivery", func(t *testing.T) {
 		server := NewRefusingRedis(t, command, 0)

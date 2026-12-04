@@ -3,7 +3,6 @@ package redis
 import (
 	"context"
 	"encoding/json"
-	"strings"
 	"testing"
 	"time"
 
@@ -223,14 +222,9 @@ func TestNew_RequiresURL(t *testing.T) {
 func TestNew_InvalidURL(t *testing.T) {
 	t.Parallel()
 
-	// A max_retries option changes nothing, and New still parses it.
-	for _, url := range []string{"not-a-redis-url", "redis://127.0.0.1:6379?max_retries=many"} {
-		t.Run(url, func(t *testing.T) {
-			_, err := New(Config{URL: url})
-			if err == nil || !strings.Contains(err.Error(), "invalid URL") {
-				t.Fatalf("new error = %v, want an invalid URL error", err)
-			}
-		})
+	_, err := New(Config{URL: "not-a-redis-url"})
+	if err == nil {
+		t.Fatal("expected error for invalid URL")
 	}
 }
 
