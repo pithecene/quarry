@@ -16,7 +16,7 @@ import (
 func testEvents() []*types.EventEnvelope {
 	return []*types.EventEnvelope{
 		{
-			ContractVersion: "0.22.0",
+			ContractVersion: "0.22.1",
 			EventID:         "evt-001",
 			RunID:           "run-001",
 			Seq:             1,
@@ -26,7 +26,7 @@ func testEvents() []*types.EventEnvelope {
 			Attempt:         1,
 		},
 		{
-			ContractVersion: "0.22.0",
+			ContractVersion: "0.22.1",
 			EventID:         "evt-002",
 			RunID:           "run-001",
 			Seq:             2,
@@ -451,7 +451,7 @@ func TestWriteEvents_StreamEntryFields(t *testing.T) {
 	defer iox.DiscardClose(s)
 
 	events := []*types.EventEnvelope{{
-		ContractVersion: "0.22.0",
+		ContractVersion: "0.22.1",
 		EventID:         "evt-golden",
 		RunID:           "run-golden",
 		Seq:             7,

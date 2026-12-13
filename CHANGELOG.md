@@ -9,6 +9,10 @@ and Quarry adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+---
+
+## [0.22.1] - 2026-12-13
+
 ### Fixed
 
 - **Redis delivery stays within its retry budget**: the Redis adapter and the Redis Streams sink now make one delivery attempt and at most `--adapter-retries` or `--event-sink-redis-retries` more. Earlier, the Redis client added three retries of its own to every attempt, or as many as a `max_retries` option in the URL stated. A sink with `--event-sink-redis-retries 2` could then send one batch 12 times where the setting allows 3, and an adapter with `--adapter-retries 0` could publish 4 times.
@@ -981,7 +985,8 @@ and Quarry adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 <!-- jscpd:ignore-start -->
 
-[Unreleased]: https://github.com/pithecene/quarry/compare/v0.22.0...HEAD
+[Unreleased]: https://github.com/pithecene/quarry/compare/v0.22.1...HEAD
+[0.22.1]: https://github.com/pithecene/quarry/compare/v0.22.0...v0.22.1
 [0.22.0]: https://github.com/pithecene/quarry/compare/v0.21.0...v0.22.0
 [0.21.0]: https://github.com/pithecene/quarry/compare/v0.20.4...v0.21.0
 [0.20.4]: https://github.com/pithecene/quarry/compare/v0.20.3...v0.20.4

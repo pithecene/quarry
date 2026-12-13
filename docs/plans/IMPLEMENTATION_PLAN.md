@@ -13,8 +13,8 @@ Quarry’s core principle:
 
 Scripts and executors remain **policy-agnostic**.
 
-## Current Status (as of v0.22.0)
-- Latest release: v0.22.0 (see CHANGELOG.md).
+## Current Status (as of v0.22.1)
+- Latest release: v0.22.1 (see CHANGELOG.md).
 - Phases 0–5 complete. Phase 6 (dogfooding) in progress.
 - The implementation gaps identified in the earlier readiness assessment are
   resolved; v1.0 qualification and sign-off remain open (see
@@ -54,6 +54,9 @@ Scripts and executors remain **policy-agnostic**.
   the format `1.3.0` upgrade notes of v0.21.0. The benchmark guide records the
   request cost of `stats metrics` on synthetic data. The cost of an unscoped
   `stats metrics` and of prune on a large dataset remains open.
+- v0.22.1 is a security patch. It upgrades `github.com/klauspost/compress` to
+  v1.20.2, which resolves GHSA-fpmh-frq8-7rj8, and holds Redis delivery to its
+  retry budget.
 
 ---
 
