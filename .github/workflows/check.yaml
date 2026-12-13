@@ -22,8 +22,14 @@ concurrency:
 jobs:
   check:
     name: 🧾 Internal Check
-    # A fork's pull request receives no secret, so it runs no internal check.
-    if: ${{ !github.event.pull_request.head.repo.fork }}
+    # The internal check is private to the maintainers. A pull request that a
+    # fork or Dependabot opens receives none of this repository's Actions
+    # secrets, so GitHub skips the job: no runner starts, and nothing pulls the
+    # check's image without access to it.
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login != 'dependabot[bot]')
     runs-on: ubuntu-latest
     # The image of the internal check's pinned release: the one line in this
     # repository that names it.
