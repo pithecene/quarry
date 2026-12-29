@@ -37,7 +37,7 @@ jobs:
         if: ${{ steps.regex-match.outputs.match != '' }}
         uses: actions/setup-node@v4
         with:
-          node-version: 24.13.0
+          node-version: 24.24.0
 
       # Non-release v* tags (e.g. v1.2.3-rc.1) are no-ops for the whole
       # workflow, so they are not subject to the monotonic gate either.
@@ -236,7 +236,7 @@ jobs:
       - name: 🧰 Setup Node
         uses: actions/setup-node@v4
         with:
-          node-version: 24.13.0
+          node-version: 24.24.0
 
       - name: ⬇️ Download Artifacts
         uses: actions/download-artifact@v4
@@ -272,7 +272,7 @@ jobs:
       - name: 🧰 Setup Node for GitHub Packages
         uses: actions/setup-node@v4
         with:
-          node-version: 24.13.0
+          node-version: 24.24.0
           registry-url: https://npm.pkg.github.com
           scope: "@pithecene"
 
@@ -402,7 +402,7 @@ jobs:
       - name: 🧰 Setup Node
         uses: actions/setup-node@v4
         with:
-          node-version: 24.13.0
+          node-version: 24.24.0
 
       - name: ⬇️ Download Artifacts
         uses: actions/download-artifact@v4
@@ -453,7 +453,7 @@ jobs:
       - name: 🧰 Setup Node for GitHub Packages
         uses: actions/setup-node@v4
         with:
-          node-version: 24.13.0
+          node-version: 24.24.0
           registry-url: https://npm.pkg.github.com
           scope: "@pithecene"
 
