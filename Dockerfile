@@ -3,29 +3,29 @@
 # =============================================================================
 # Stage 1: build — compile Go binary with embedded executor bundle
 # =============================================================================
-FROM node:24.24.0-bookworm-slim AS build
+# This stage runs on the builder's own platform and cross-compiles, because the
+# Go compiler is slow under emulation.
+FROM --platform=$BUILDPLATFORM node:24.24.0-bookworm-slim AS build
 
 # Pin the Go toolchain to mise.toml. The digests come from
 # https://go.dev/dl/?mode=json&include=all for this exact version.
 ARG GO_VERSION=1.27.5
 ARG GO_SHA256_AMD64=174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91
 ARG GO_SHA256_ARM64=6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb
-# TARGETARCH is injected by BuildKit for multi-platform builds (e.g. amd64, arm64).
-ARG TARGETARCH
-# Commit SHA for version embedding (.git is excluded from Docker context).
-ARG COMMIT=unknown
+# BuildKit injects BUILDARCH, the architecture that this stage runs on.
+ARG BUILDARCH
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates curl git \
   && rm -rf /var/lib/apt/lists/*
 
 # Install Go from the official tarball after checking its SHA-256.
-RUN case "$TARGETARCH" in \
+RUN case "$BUILDARCH" in \
       amd64) GO_SHA256="$GO_SHA256_AMD64" ;; \
       arm64) GO_SHA256="$GO_SHA256_ARM64" ;; \
-      *) echo "ERROR: no pinned Go digest for ${TARGETARCH:-unknown}" >&2; exit 1 ;; \
+      *) echo "ERROR: no pinned Go digest for ${BUILDARCH:-unknown}" >&2; exit 1 ;; \
     esac \
-  && curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-${TARGETARCH}.tar.gz" -o /tmp/go.tar.gz \
+  && curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-${BUILDARCH}.tar.gz" -o /tmp/go.tar.gz \
   && echo "${GO_SHA256}  /tmp/go.tar.gz" | sha256sum -c - \
   && tar -C /usr/local -xzf /tmp/go.tar.gz \
   && rm /tmp/go.tar.gz
@@ -62,9 +62,14 @@ RUN pnpm -C sdk run build \
   && pnpm -C executor-node run bundle
 
 WORKDIR /src/quarry
+# The steps above serve every target platform; only this compile differs.
+ARG TARGETOS
+ARG TARGETARCH
+# Commit SHA for version embedding (.git is excluded from Docker context).
+ARG COMMIT=unknown
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
-    CGO_ENABLED=0 go build -ldflags "-X main.commit=${COMMIT}" -o /usr/local/bin/quarry ./cmd/quarry
+    CGO_ENABLED=0 GOOS="$TARGETOS" GOARCH="$TARGETARCH" go build -ldflags "-X main.commit=${COMMIT}" -o /usr/local/bin/quarry ./cmd/quarry
 
 # =============================================================================
 # Stage 2: deps — install runtime Node.js dependencies
