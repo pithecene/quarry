@@ -13,8 +13,8 @@ Quarry’s core principle:
 
 Scripts and executors remain **policy-agnostic**.
 
-## Current Status (as of v0.22.1)
-- Latest release: v0.22.1 (see CHANGELOG.md).
+## Current Status (as of v0.22.2)
+- Latest release: v0.22.2 (see CHANGELOG.md).
 - Phases 0–5 complete. Phase 6 (dogfooding) in progress.
 - The implementation gaps identified in the earlier readiness assessment are
   resolved; v1.0 qualification and sign-off remain open (see
@@ -57,6 +57,9 @@ Scripts and executors remain **policy-agnostic**.
 - v0.22.1 is a security patch. It upgrades `github.com/klauspost/compress` to
   v1.20.2, which resolves GHSA-fpmh-frq8-7rj8, and holds Redis delivery to its
   retry budget.
+- v0.22.2 is a security patch. Binaries and images build with Go 1.27.5, the
+  images run Node.js 24.24.0 and pin `ws` 8.23.4, and no Quarry behavior
+  changes.
 
 ---
 

@@ -9,6 +9,10 @@ and Quarry adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+---
+
+## [0.22.2] - 2026-12-29
+
 ### Security
 
 - **Binaries and images build with Go 1.27.5**: v0.22.1 used Go 1.27.3, whose standard library has five known vulnerabilities in code that Quarry calls: GO-2026-6859, GO-2026-7038, GO-2026-7049, GO-2026-7051, and GO-2026-7052. They concern `net/http` and `encoding/json`, and Go 1.27.5 fixes all of them.
@@ -999,7 +1003,8 @@ and Quarry adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 <!-- jscpd:ignore-start -->
 
-[Unreleased]: https://github.com/pithecene/quarry/compare/v0.22.1...HEAD
+[Unreleased]: https://github.com/pithecene/quarry/compare/v0.22.2...HEAD
+[0.22.2]: https://github.com/pithecene/quarry/compare/v0.22.1...v0.22.2
 [0.22.1]: https://github.com/pithecene/quarry/compare/v0.22.0...v0.22.1
 [0.22.0]: https://github.com/pithecene/quarry/compare/v0.21.0...v0.22.0
 [0.21.0]: https://github.com/pithecene/quarry/compare/v0.20.4...v0.21.0
