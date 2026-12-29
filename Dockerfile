@@ -3,13 +3,13 @@
 # =============================================================================
 # Stage 1: build — compile Go binary with embedded executor bundle
 # =============================================================================
-FROM node:24.13.0-bookworm-slim AS build
+FROM node:24.24.0-bookworm-slim AS build
 
 # Pin the Go toolchain to mise.toml. The digests come from
 # https://go.dev/dl/?mode=json&include=all for this exact version.
-ARG GO_VERSION=1.27.3
-ARG GO_SHA256_AMD64=65efbc80fdc1fa2cd2631cad5b481777a68e8725f34e89f50fc6ac714e379b40
-ARG GO_SHA256_ARM64=a06e99309dbcbdca1a8ccd2282c3ee146e55930886e26b4f1193269587165f49
+ARG GO_VERSION=1.27.5
+ARG GO_SHA256_AMD64=174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91
+ARG GO_SHA256_ARM64=6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb
 # TARGETARCH is injected by BuildKit for multi-platform builds (e.g. amd64, arm64).
 ARG TARGETARCH
 # Commit SHA for version embedding (.git is excluded from Docker context).
@@ -69,7 +69,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 # =============================================================================
 # Stage 2: deps — install runtime Node.js dependencies
 # =============================================================================
-FROM node:24.13.0-bookworm-slim AS deps
+FROM node:24.24.0-bookworm-slim AS deps
 
 WORKDIR /opt/quarry
 
@@ -79,10 +79,11 @@ ENV PUPPETEER_SKIP_DOWNLOAD=true
 
 # Pin exact versions matching pnpm-lock.yaml for reproducible builds.
 # npm resolves this tree independently of pnpm-lock.yaml, so the security
-# override for basic-ftp (transitive via @puppeteer/browsers → proxy-agent)
-# must be restated here as an npm root override.
+# overrides for basic-ftp (transitive via @puppeteer/browsers → proxy-agent)
+# and ws (transitive via puppeteer-core) must be restated here as npm root
+# overrides.
 RUN npm init -y >/dev/null \
-  && npm pkg set 'overrides.basic-ftp=6.2.4' \
+  && npm pkg set 'overrides.basic-ftp=6.2.4' 'overrides.ws=8.23.4' \
   && npm install --omit=dev \
   puppeteer@25.14.0 \
   puppeteer-extra@3.3.6 \
@@ -92,7 +93,7 @@ RUN npm init -y >/dev/null \
 # =============================================================================
 # Stage 3: slim — runtime image without Chromium
 # =============================================================================
-FROM node:24.13.0-bookworm-slim AS slim
+FROM node:24.24.0-bookworm-slim AS slim
 
 # Inherited by the full stage. The source label links the GHCR package to
 # this repository.

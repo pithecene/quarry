@@ -64,7 +64,7 @@ to avoid it.
 
 | Runtime | Version | Notes |
 |---------|---------|-------|
-| Go | 1.27.3 | Exact version |
+| Go | 1.27.5 | Exact version |
 | Node.js | 22.18+, 23.6+ | Native TypeScript type stripping enabled by default |
 | Node.js | 22.6–22.17, 23.0–23.5 | Requires `NODE_OPTIONS=--experimental-strip-types`; puppeteer 25 requires 22.12+ (stay on puppeteer 24 on 22.6–22.11) |
 
