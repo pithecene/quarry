@@ -11,11 +11,17 @@ and Quarry adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Security
 
-- **Binaries and images build with Go 1.27.5**: v0.22.1 used Go 1.27.3, whose standard library has five known vulnerabilities in code that Quarry calls: GO-2026-6859, GO-2026-7038, GO-2026-7049, GO-2026-7051, and GO-2026-7052. They concern `net/http` and `encoding/json`, and Go 1.27.5 fixes all of them. A program that imports Quarry takes the standard library of its own Go toolchain, so build it with Go 1.27.5 or later.
-- **Images run Node.js 24.24.0**: the images held Node.js 24.13.0. The later 24.x releases fix vulnerabilities in TLS, HTTP, HTTP/2, and DNS, among others. An installation outside the images uses its own Node.js, so upgrade that one separately.
-- **Images pin `ws` 8.23.4**: Puppeteer uses `ws` to talk to the browser. In releases before 8.23.0, a peer that floods the connection with pings can exhaust the memory of the process (GHSA-37g9-w4hg-h9qr, Dependabot #64). An installation outside the images resolves its own `ws`, so check that it is 8.23.0 or later.
+- **Binaries and images build with Go 1.27.5**: v0.22.1 used Go 1.27.3, whose standard library has five known vulnerabilities in code that Quarry calls: GO-2026-6859, GO-2026-7038, GO-2026-7049, GO-2026-7051, and GO-2026-7052. They concern `net/http` and `encoding/json`, and Go 1.27.5 fixes all of them.
+- **Images run Node.js 24.24.0**: the images held Node.js 24.13.0. The later 24.x releases fix vulnerabilities in TLS, HTTP, HTTP/2, and DNS, among others.
+- **Images pin `ws` 8.23.4**: Puppeteer uses `ws` to talk to the browser. In releases before 8.23.0, a peer that floods the connection with pings can exhaust the memory of the process (GHSA-37g9-w4hg-h9qr, Dependabot #64).
 - **Go modules**: Quarry upgrades `github.com/andybalholm/brotli` to v1.2.8 (GO-2026-6888) and `golang.org/x/sys` to v0.44.0 (GO-2026-5024). `govulncheck` finds no call from Quarry to the vulnerable code of either module.
 - **Development tools**: Vite 7.3.8 (GHSA-p4f5-76q4-ffq7, Dependabot #67) and `semver` 7.8.6 (GHSA-rfgr-cjwv-66j6, Dependabot #68) resolve two advisories in the development dependencies. No Quarry binary or SDK package contains either of them.
+
+### Upgrade Notes
+
+- **Scripts that bring their own Puppeteer**: an installation outside the images resolves its own `ws`, and so does a container that mounts a `node_modules` directory with Puppeteer in it. Check that `ws` is 8.23.0 or later there.
+- **Installations outside the images**: they use their own Node.js. Upgrade it to the current security release of its line.
+- **Programs that import Quarry**: they take the standard library of their own Go toolchain. Build them with Go 1.27.5 or later.
 
 ---
 
