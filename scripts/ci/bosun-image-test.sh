@@ -32,6 +32,6 @@ fi
 rm "$STUB_CALLS"
 STUB_RELEASE=1.2.3 task --dry scripts:lint 2> /dev/null
 [ ! -e "$STUB_CALLS" ] || fail "a task that runs no check asked for the selected release"
-plan=$(STUB_RELEASE=1.2.3 task --dry check 2>&1)
+plan=$(STUB_RELEASE=1.2.3 task --color=false --dry check 2>&1)
 [[ $plan == *"scripts/ci/internal-check.sh ghcr.io/pithecene/bosun:1.2.3" ]] || fail "the check runs another image: $plan"
 echo "bosun-image-test.sh: every case holds"
