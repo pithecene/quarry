@@ -1,9 +1,6 @@
 version: '3'
 
 vars:
-  # The internal check's image, as CI's check job names it.
-  BOSUN_IMAGE:
-    sh: scripts/ci/bosun-image.sh
   TS_PACKAGES: sdk executor-node
   COMMIT:
     sh: scripts/ci/commit.sh
@@ -134,13 +131,19 @@ tasks:
 
   check:login:
     desc: Log in once to the registry that holds the internal check's image, with the read-only registry token
+    vars:
+      BOSUN_IMAGE:
+        sh: scripts/ci/bosun-image.sh
     status:
       - docker manifest inspect "{{.BOSUN_IMAGE}}"
     cmds:
       - docker login ghcr.io
 
   check:
-    desc: Run the internal check (bosun.yaml) in the image that CI's check job names (needs read access to it)
+    desc: Run the internal check (bosun.yaml) at the workstation's selected release (needs read access to its image)
+    vars:
+      BOSUN_IMAGE:
+        sh: scripts/ci/bosun-image.sh
     deps: [check:login]
     cmds:
       - scripts/ci/internal-check.sh {{.BOSUN_IMAGE}}
@@ -195,6 +198,8 @@ tasks:
     desc: Test the release tool against a fake world of registries
     cmds:
       - pnpm exec vitest run --root scripts/release
+      - sh scripts/ci/bosun-channel-test.sh
+      - scripts/ci/bosun-image-test.sh
 
   # ==================
   # Docker tasks

@@ -20,8 +20,33 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Bosun's signed stable channel selects the release of the internal check, so
+  # no file of this repository selects one. The job skips where the check does.
+  bosun_image:
+    name: 🔎 Resolve the Check's Image
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login != 'dependabot[bot]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      image: ${{ steps.bosun.outputs.image }}
+    steps:
+      - name: 📥 Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: 🔎 Read the Signed Channel
+        id: bosun
+        env:
+          BOSUN_REGISTRY_TOKEN: ${{ secrets.BOSUN_REGISTRY_TOKEN }}
+        run: scripts/ci/check-image.sh
+
   check:
     name: 🧾 Internal Check
+    needs: [bosun_image]
     # The internal check is private to the maintainers. A pull request that a
     # fork or Dependabot opens receives none of this repository's Actions
     # secrets, so GitHub skips the job: no runner starts, and nothing pulls the
@@ -31,10 +56,8 @@ jobs:
       (github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.user.login != 'dependabot[bot]')
     runs-on: ubuntu-latest
-    # The image of the internal check's pinned release: the one line in this
-    # repository that names it.
     container:
-      image: ghcr.io/pithecene/bosun:0.29.1
+      image: ${{ needs.bosun_image.outputs.image }}
       credentials: { username: bosun, password: "${{ secrets.BOSUN_REGISTRY_TOKEN }}" }
     # The same read-only token reads Pithecene's layer, which bosun.yaml extends.
     env:
@@ -53,6 +76,10 @@ jobs:
             ~/.cache
           key: bosun-go-${{ hashFiles('quarry/go.sum') }}
           restore-keys: bosun-go-
+
+      # The runner holds no Suds, so the job states the policy that turns off its enforcement.
+      - name: 🧾 State the Runner's Policy
+        run: scripts/ci/runner-policy.sh
 
       # On a pull request, the event file holds the pull request, so Bosun
       # checks its title and body as well as the repository. A push or a run
