@@ -9,6 +9,10 @@ and Quarry adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Changed
+
+- **Quarry requires Lode v0.20.2**: Lode v0.20.1 and v0.20.2 upgrade `github.com/klauspost/compress`, `github.com/andybalholm/brotli`, and `golang.org/x/sys` to releases that fix known vulnerabilities. Quarry v0.22.2 already builds with the fixed versions of all three, so its reads, writes, and prunes behave as before.
+
 ---
 
 ## [0.22.2] - 2026-12-29
